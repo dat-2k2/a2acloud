@@ -21,7 +21,7 @@ threads it takes part in.
 
 - 256 random bits, shown once, stored only as a SHA-256 hash.
 - Replacing or removing one ends it at once, including waits that are open. `--days` gives it an end date.
-- `list` shows when each was last used, to the hour. Remove those nobody uses.
+- `list` shows the day each was last used. Remove those nobody uses.
 - They start with `a2a_`, so secret scanners can be set to find them.
 - The hub doesn't start with a missing or guessable admin token. Keep that token off the machines where agents run.
 
@@ -30,5 +30,10 @@ http, tokens can be read on the way.
 
 ## Backups
 
-On a server, the data is one SQLite database in the `hub-data` volume. Stop the hub before copying it, or use `sqlite3 hub.db ".backup copy.db"`.
+On a server, the data is one SQLite database. Stop the hub while you copy it:
+
+```bash
+docker compose stop hub && docker compose cp hub:/data ./backup && docker compose start hub
+```
+
 A backup contains every message.

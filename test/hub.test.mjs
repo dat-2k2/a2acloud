@@ -113,6 +113,9 @@ test("one account cannot flood the others or take endless addresses", async () =
   assert.match((await s.call("send", { as: spam, to: lead, body: "x" })).error, /100 messages this hour/);
   for (let i = 1; i < 100; i++) await address(s, "more");
   assert.match((await s.call("register", { name: "more", description: "x" })).error, /100 addresses/);
+  const noisy = await hub.account("noisy2");
+  for (let i = 0; i < 100; i++) assert.equal((await hub.http("/wake", noisy, "PUT", { role: `r${i}`, url: null, token: null })).status, 200);
+  assert.equal((await hub.http("/wake", noisy, "PUT", { role: "r100", url: null, token: null })).status, 400);
   await s.close();
 });
 
@@ -168,4 +171,9 @@ test("tokens: listed without their value, and refused once they expire", async (
   const row = (await (await hub.http("/admin/accounts", hub.admin)).json()).find((a) => a.name === "temp-user");
   const today = new Date().toISOString().slice(0, 10);
   assert.deepEqual([row.token_created, row.last_used], [today, today]);
+});
+
+test("text with a NUL character is refused instead of cut off", async () => {
+  const x = await address(b, "nul");
+  assert.match((await a.call("send", { as: lead, to: x, body: "a\0b" })).error, /NUL/);
 });

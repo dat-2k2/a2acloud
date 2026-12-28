@@ -10,7 +10,6 @@ import { handle, weakAdminToken } from "./http.ts";
 import { type Config, type Host, HubCore, type SqlValue } from "./hub.ts";
 
 const env = process.env as Config & { PORT?: string; HOST?: string; DATA_DIR?: string };
-const MAX_BODY = 1024 * 1024;
 const DAY = 24 * 3_600_000;
 
 if (weakAdminToken(env.ADMIN_TOKEN)) {
@@ -51,7 +50,7 @@ const transaction: Host["transaction"] = (run) => {
     db.exec("COMMIT");
     return result;
   } catch (e) {
-    db.exec("ROLLBACK");
+    if (db.isTransaction) db.exec("ROLLBACK"); // a full disk has already ended it
     throw e;
   }
 };
@@ -66,34 +65,38 @@ function schedule(at: number | null) {
 const hub = new HubCore({ sql, transaction, schedule }, env);
 await hub.tick(); // catch up with what fell due while the server was off
 
+const METHODS = new Set(["GET", "POST", "PUT", "DELETE"]);
+const left = (e: unknown) => ["ERR_STREAM_PREMATURE_CLOSE", "ECONNRESET", "ABORT_ERR"].includes((e as NodeJS.ErrnoException).code ?? "");
+
 const server = createServer(async (req, res) => {
+  const refuse = (status: number, error: string) => {
+    if (res.headersSent) return void res.destroy();
+    res.writeHead(status, { "content-type": "application/json", connection: "close" }).end(JSON.stringify({ error }));
+  };
+  // Not logged: anyone can send these, as fast as they like.
+  if (!METHODS.has(req.method ?? "") || !req.url?.startsWith("/") || !URL.canParse(`http://hub${req.url}`)) return refuse(400, "bad request");
+  req.on("error", () => {}); // the client left while sending
   try {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    for await (const c of req) {
-      if ((size += c.length) > MAX_BODY) {
-        res.writeHead(413, { "content-type": "application/json", connection: "close" }).end('{"error":"request too large"}');
-        return;
-      }
-      chunks.push(c);
-    }
     const gone = new AbortController();
     res.once("close", () => gone.abort());
     const headers = new Headers(Object.entries(req.headers).flatMap(([k, v]) => (v === undefined ? [] : Array.isArray(v) ? v.map((x) => [k, x]) : [[k, v]])) as [string, string][]);
-    const response = await handle(new Request(new URL(req.url ?? "/", "http://hub"), {
-      method: req.method, headers, body: size ? Buffer.concat(chunks) : undefined, signal: gone.signal,
-    }), hub, env);
-    res.writeHead(response.status, Object.fromEntries(response.headers));
+    // The body stays unread until handle() has checked the token, so strangers can't fill the memory.
+    const body = req.method === "GET" ? undefined : (Readable.toWeb(req) as unknown as ReadableStream);
+    const response = await handle(new Request(`http://hub${req.url}`, { method: req.method, headers, body, signal: gone.signal, duplex: "half" } as RequestInit), hub, env);
+    // An unread rest of the body ends with the connection.
+    res.writeHead(response.status, { ...Object.fromEntries(response.headers), ...(response.status >= 400 ? { connection: "close" } : {}) });
     res.flushHeaders();
     if (response.body) await pipeline(Readable.fromWeb(response.body as unknown as WebStream), res);
     else res.end();
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ERR_STREAM_PREMATURE_CLOSE") return; // the client left during a wait
+    if (left(e) || res.destroyed) return;
     console.error("request failed:", e);
-    if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" }).end('{"error":"internal error"}');
-    else res.destroy();
+    refuse(500, "internal error");
   }
 });
+server.headersTimeout = 10_000;
+server.requestTimeout = 30_000; // for sending the request; a waiting answer may take longer
+server.maxConnections = 1000;
 const port = Number(env.PORT ?? 8787);
 server.listen(port, env.HOST ?? "127.0.0.1", () => console.log(`a2acloud listens on ${env.HOST ?? "127.0.0.1"}:${port}, data in ${dir}`));
 

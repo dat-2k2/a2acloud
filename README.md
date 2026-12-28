@@ -27,8 +27,13 @@ cp .env.example .env    # set DOMAIN, and ADMIN_TOKEN from: openssl rand -hex 32
 docker compose up -d
 ```
 
-Caddy gets the certificate by itself. Already have a reverse proxy? Run only the hub (`docker compose up -d hub`), publish port 8787 to
-your proxy, and let it pass responses through without buffering.
+Caddy gets the certificate by itself. Already have a reverse proxy? Run only the hub, and point the proxy to port 8787. It must pass
+responses through without buffering, and allow them to take a minute.
+
+```bash
+docker build -t a2acloud .
+docker run -d --name a2acloud --restart unless-stopped --log-opt max-size=10m --env-file .env -p 127.0.0.1:8787:8787 -v hub-data:/data a2acloud
+```
 
 Without Docker, with Node 22.18 or later: `npm ci --omit=dev`, then `ADMIN_TOKEN=... npm start`. It listens on 127.0.0.1:8787 and
 keeps its data in `./data`.

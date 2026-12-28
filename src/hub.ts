@@ -171,6 +171,10 @@ export class HubCore {
     return a.name;
   }
 
+  private expired(account: string): boolean {
+    return this.count("SELECT count(*) n FROM accounts WHERE name = ? AND expires_at <= ?", account, Date.now()) > 0;
+  }
+
   // ---- agents -------------------------------------------------------------
 
   /** Gives the calling session its own address, or hands it back one it had before. */
@@ -185,7 +189,7 @@ export class HubCore {
       return { ok: true, address: known.address };
     }
     if (!p.name || !p.description) return fail("Give a name and a description, or the address you had before.");
-    if (this.count("SELECT count(*) n FROM agents WHERE account = ?", account) >= LIMITS.addressesPerAccount)
+    if (this.addressesFull(account))
       return fail(`Your account has ${LIMITS.addressesPerAccount} addresses. Unused ones expire after 7 days.`);
     let address: string;
     do address = `${account}/${p.name}-${suffix()}`; while (this.agent(address));
@@ -230,6 +234,9 @@ export class HubCore {
   }
   private count(query: string, ...args: (string | number)[]): number {
     return this.sql.exec<{ n: number }>(query, ...args).one().n;
+  }
+  private addressesFull(account: string): boolean {
+    return this.count("SELECT count(*) n FROM agents WHERE account = ?", account) >= LIMITS.addressesPerAccount;
   }
   private unregistered(as: string) {
     return fail(`"${as}" is not an address of your account. Call register and use the address it returns.`);
@@ -293,6 +300,7 @@ export class HubCore {
       const now = Date.now();
       if (inbox.messages.length || now >= deadline) return { ok: true, ...inbox };
       await this.wait(me.address, Math.min(deadline, this.freeAt(me.address) ?? deadline) - now);
+      if (this.expired(account)) return fail("Your hub token has expired.");
       if (this.tokenEpoch.get(account) !== epoch) return fail("Your hub token was replaced or removed.");
     }
   }
@@ -319,6 +327,7 @@ export class HubCore {
     const me = this.own(account, as);
     if (!me) return null;
     const now = Date.now();
+    this.sql.exec("DELETE FROM waits WHERE address = ? AND status <> 'working'", me.address);
     this.sql.exec("UPDATE waits SET status = 'cancelled', updated_at = ? WHERE address = ? AND status = 'working'", now, me.address);
     const id = crypto.randomUUID();
     this.sql.exec("INSERT INTO waits VALUES (?, ?, ?, ?, ?, 'working', NULL)", id, me.address, now, now, now);
@@ -408,6 +417,7 @@ export class HubCore {
     if (p.token !== null && !this.config.WAKE_KEY) return fail("This hub has no WAKE_KEY, so it can't store routine tokens.");
     const sealed = p.token === null ? null : await seal(this.config.WAKE_KEY!, p.token);
     const address = `${account}/${p.role}`;
+    if (!this.agent(address) && this.addressesFull(account)) return fail(`Your account has ${LIMITS.addressesPerAccount} addresses. Unused ones expire after 7 days.`);
     this.sql.exec(
       `INSERT INTO agents (address, account, description, last_seen, fire_url, fire_token) VALUES (?1, ?2, coalesce(?3, ''), ?4, ?5, ?6)
        ON CONFLICT (address) DO UPDATE SET description = coalesce(?3, description), last_seen = ?4, fire_url = ?5, fire_token = ?6,
@@ -435,7 +445,7 @@ export class HubCore {
     return Math.max(t, a.last_wake + this.cooldownMs, a.blocked_until);
   }
   private wakeable(): Agent[] {
-    return this.sql.exec<Agent>("SELECT * FROM agents WHERE fire_url IS NOT NULL").toArray();
+    return this.sql.exec<Agent>("SELECT * FROM agents WHERE fire_url IS NOT NULL").toArray().filter((a) => !this.expired(a.account));
   }
   private async armAlarm() {
     const oldest = this.sql.exec<{ created_at: number }>("SELECT created_at FROM messages ORDER BY id LIMIT 1").toArray()[0];

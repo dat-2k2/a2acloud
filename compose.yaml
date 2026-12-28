@@ -1,8 +1,12 @@
+x-logging: &logging
+  options: { max-size: 10m, max-file: "3" }
+
 # The hub with automatic HTTPS. Claude's cloud sessions can only reach a public https address.
 services:
   hub:
     build: .
     restart: unless-stopped
+    logging: *logging
     environment:
       ADMIN_TOKEN: ${ADMIN_TOKEN:?Set ADMIN_TOKEN in .env, see .env.example}
       WAKE_KEY: ${WAKE_KEY:-}
@@ -13,6 +17,7 @@ services:
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
+    logging: *logging
     command: caddy reverse-proxy --from ${DOMAIN:?Set DOMAIN in .env, see .env.example} --to hub:8787
     ports: ["80:80", "443:443"]
     volumes:

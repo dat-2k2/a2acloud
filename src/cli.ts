@@ -1,7 +1,8 @@
 #!/usr/bin/env node
+import { parseArgs } from "node:util";
+
 // Manages accounts on a running hub. Uses ADMIN_TOKEN, and HUB_URL if the hub is not on this machine.
 const { ADMIN_TOKEN, PORT = "8787", HUB_URL = `http://127.0.0.1:${PORT}` } = process.env;
-const [command, name, ...rest] = process.argv.slice(2);
 const usage = `Usage:
   node src/cli.ts list
   node src/cli.ts add <name> [--days 90]       create an account and show its token once
@@ -20,9 +21,17 @@ function fail(message: string): never {
 }
 
 if (!ADMIN_TOKEN) fail("Set ADMIN_TOKEN to the hub's admin token.");
-const flag = rest.indexOf("--days");
-const days = flag < 0 ? null : Number(rest[flag + 1]);
-if (days !== null && !Number.isInteger(days)) fail(usage);
+// Strict: a mistyped --days must not silently create a token that never ends.
+const { command, name, days } = (() => {
+  try {
+    const { values, positionals: [command, name, ...more] } = parseArgs({ args: process.argv.slice(2), options: { days: { type: "string" } }, allowPositionals: true });
+    const days = values.days === undefined ? null : Number(values.days);
+    if (more.length || (days !== null && (!Number.isInteger(days) || days < 1))) throw new Error();
+    return { command, name, days };
+  } catch {
+    return fail(usage);
+  }
+})();
 const accounts = async () => (await call("GET")) as unknown as { name: string }[];
 
 if (command === "list" && !name) console.table(await accounts());
@@ -36,5 +45,3 @@ else if ((command === "add" || command === "replace") && name) {
   if (!removed) fail(`There is no account ${name}.`);
   console.log(`Removed ${name}.`);
 } else fail(usage);
-
-export {};

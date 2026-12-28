@@ -1,0 +1,20 @@
+# Publishing a release moves the "production" branch to it. A deployment that follows that branch, such as Cloudflare's
+# Git integration, then updates itself. Do nothing here to skip this: without the branch, the job ends right away.
+name: Release
+on:
+  release:
+    types: [released]
+permissions:
+  contents: write
+jobs:
+  production:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Move production to this release
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if ! git ls-remote --exit-code --heads origin production; then echo "No production branch"; exit 0; fi
+          git push origin "refs/tags/$TAG^{commit}:refs/heads/production"

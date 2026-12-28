@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "a2acloud",
+  "main": "src/cloudflare.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "Hub" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
+  // Secrets (.dev.vars locally, `wrangler secret put` when deployed): ADMIN_TOKEN, and WAKE_KEY if you start sessions through routines
+  "observability": { "enabled": true }
+}

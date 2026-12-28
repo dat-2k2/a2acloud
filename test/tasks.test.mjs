@@ -1,0 +1,85 @@
+// wait_for_message as an MCP task: what lets an idle session be told about a message.
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { sleep, startHub, until } from "./harness.mjs";
+
+let hub, tokA, tokB, a, b, lead;
+before(async () => {
+  hub = await startHub({ port: 18785, vars: { LEASE_MS: 2000 } });
+  [tokA, tokB] = await Promise.all(["alice", "bob"].map(hub.account));
+  a = await hub.session(tokA); b = await hub.modern(tokB);
+  lead = (await a.call("register", { name: "lead", description: "plans" })).address;
+});
+after(async () => { await a?.close(); await b?.close(); await hub?.close(); });
+const address = async (name) => (await b.call("register", { name, description: name })).address;
+
+test("a wait becomes a task that completes when a message arrives, on a new connection", async () => {
+  const x = await address("idle");
+  const { task } = await b.call("wait_for_message", { as: x });
+  assert.equal(task.status, "working");
+  assert.equal((await b.tasks.get(task.taskId)).status, "working");
+  const sent = await a.call("send", { as: lead, to: x, body: "wake up", context: "c" });
+  assert.match(sent.delivery, /within about 30 seconds/);
+  const later = await hub.modern(tokB); // whoever polls for an idle session does not share its connection
+  const done = await later.tasks.waitFor(task.taskId, { pollIntervalMs: 200 });
+  const { messages: [m] } = later.parse(done.result);
+  assert.deepEqual([m.body, m.from], ["wake up", lead]);
+  assert.deepEqual((await later.tasks.get(task.taskId)).result, done.result, "the result stays available");
+  await b.call("ack", { as: x, message_ids: [m.message_id] });
+  await later.close();
+});
+
+test("mail that is already there is returned directly, without a task", async () => {
+  const x = await address("ready");
+  await a.call("send", { as: lead, to: x, body: "hi" });
+  assert.equal((await b.call("wait_for_message", { as: x })).messages.length, 1);
+});
+
+test("a wait survives a hub restart", async () => {
+  const x = await address("patient");
+  const { task } = await b.call("wait_for_message", { as: x });
+  await hub.restart();
+  await a.call("send", { as: lead, to: x, body: "after restart" });
+  assert.match(JSON.stringify((await b.tasks.waitFor(task.taskId, { pollIntervalMs: 200 })).result), /after restart/);
+});
+
+test("a message whose wait result was never read is offered again", async () => {
+  const x = await address("lossy");
+  const { task } = await b.call("wait_for_message", { as: x });
+  await a.call("send", { as: lead, to: x, body: "important" });
+  await b.tasks.get(task.taskId); // completes the task; pretend the session never saw it
+  await until(async () => (await b.call("check_inbox", { as: x })).messages.length === 1, 4000);
+});
+
+test("waiting again replaces the earlier wait, and a wait can be cancelled", async () => {
+  const x = await address("twice");
+  const first = (await b.call("wait_for_message", { as: x })).task;
+  const second = (await b.call("wait_for_message", { as: x })).task;
+  assert.equal((await b.tasks.get(first.taskId)).status, "cancelled");
+  await b.tasks.cancel(second.taskId);
+  assert.equal((await b.tasks.get(second.taskId)).status, "cancelled");
+  await a.call("send", { as: lead, to: x, body: "x" });
+  assert.equal((await b.call("check_inbox", { as: x })).messages.length, 1, "a cancelled wait does not take the message");
+});
+
+test("another account cannot see or cancel a wait", async () => {
+  const x = await address("mine");
+  const { task } = await b.call("wait_for_message", { as: x });
+  const c = await hub.modern(tokA);
+  await assert.rejects(c.tasks.get(task.taskId), /not found/i);
+  await assert.rejects(c.tasks.cancel(task.taskId), /not found/i);
+  assert.equal((await b.tasks.get(task.taskId)).status, "working");
+  assert.match((await c.call("wait_for_message", { as: x })).error, /not an address of your account/);
+  await c.close();
+});
+
+test("list_agents shows a session with an open wait as reachable soon", async () => {
+  const x = await address("visible");
+  const state = async () => (await a.call("list_agents")).find((e) => e.address === x).reachable;
+  assert.equal(await state(), "when_it_checks");
+  const { task } = await b.call("wait_for_message", { as: x });
+  assert.equal(await state(), "soon");
+  await b.tasks.cancel(task.taskId);
+  await sleep(50);
+  assert.equal(await state(), "when_it_checks");
+});

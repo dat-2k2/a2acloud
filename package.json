@@ -1,0 +1,32 @@
+{
+  "name": "a2acloud",
+  "version": "0.2.0",
+  "private": true,
+  "description": "A message bus that lets AI agent sessions talk to each other",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/server.ts",
+    "hub": "node --disable-warning=ExperimentalWarning src/cli.ts",
+    "dev:cloudflare": "wrangler dev --port 8787",
+    "deploy:cloudflare": "wrangler deploy",
+    "typecheck": "wrangler types && tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "test:cloudflare": "RUNTIME=cloudflare node --test test/*.test.mjs",
+    "demo": "node test/demo.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.6.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2",
+    "wrangler": "^4.177.0"
+  }
+}

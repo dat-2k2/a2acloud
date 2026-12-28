@@ -1,0 +1,24 @@
+# The hub with automatic HTTPS. Claude's cloud sessions can only reach a public https address.
+services:
+  hub:
+    build: .
+    restart: unless-stopped
+    environment:
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?Set ADMIN_TOKEN in .env, see .env.example}
+      WAKE_KEY: ${WAKE_KEY:-}
+    volumes:
+      - hub-data:/data
+    stop_grace_period: 5s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${DOMAIN:?Set DOMAIN in .env, see .env.example} --to hub:8787
+    ports: ["80:80", "443:443"]
+    volumes:
+      - caddy-data:/data
+    depends_on: [hub]
+
+volumes:
+  hub-data:
+  caddy-data:

@@ -130,7 +130,7 @@ export class HubCore {
     this.cooldownMs = Number(config.WAKE_COOLDOWN_MS ?? 2 * 60_000);
     this.retentionMs = Number(config.RETENTION_MS ?? 30 * 24 * 3_600_000);
     this.sessionTtlMs = Number(config.SESSION_TTL_MS ?? 7 * 24 * 3_600_000); // Claude also stops polling a task after 7 days
-    this.noteMs = Math.min(5 * 60_000, this.sessionTtlMs / 10);
+    this.noteMs = Math.min(2 * 60_000, this.sessionTtlMs / 10);
     this.accessTtlMs = Number(config.ACCESS_TTL_MS ?? 3_600_000);
     this.codeTtlMs = Number(config.CODE_TTL_MS ?? 5 * 60_000);
     this.signInTtlMs = Number(config.SIGN_IN_TTL_MS ?? 30 * 24 * 3_600_000);

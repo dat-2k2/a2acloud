@@ -57,17 +57,18 @@ It has been tested against stand-ins for GitHub and the client, not yet against 
 On a server, the data is one SQLite database. Stop the hub while you copy it:
 
 ```bash
-docker compose stop hub && docker compose cp hub:/data ./backup && docker compose start hub
+docker compose stop hub && docker compose cp hub:/data "./backup-$(date +%F-%H%M)" && docker compose start hub
 ```
 
-To go back to that copy, replacing everything since:
+To go back to a copy, replacing everything since, put its folder's name in place of `backup-2027-01-31-0900`:
 
 ```bash
 docker compose stop hub
-docker compose run --rm -u root -v ./backup:/backup hub sh -c 'rm -f /data/hub.db* && cp /backup/hub.db* /data/ && chown node:node /data/hub.db*'
+docker compose run --rm -u root -v ./backup-2027-01-31-0900:/backup hub sh -c 'rm -f /data/hub.db* && cp /backup/hub.db* /data/ && chown node:node /data/hub.db*'
 docker compose start hub
 ```
 
 - A backup contains every message, also those that are deleted later. Keep it like the hub itself.
 - **Going back brings back keys and people that you removed since.** Look at the owner's page afterwards.
 - On Cloudflare, the hub offers no backup.
+- On a server, deleted text is overwritten in `hub.db`, but can stay in the file `hub.db-wal` next to it until the hub restarts.

@@ -65,5 +65,5 @@ What stays open:
   out everywhere" shows the keys for this reason.
 - GitHub stays signed in after signing out here. On a shared computer, sign out there too.
 - Someone can delete their account, and with it conversations that others wanted to keep. Until now only the admin could.
-- After an app is disconnected, others may be told for up to 90 seconds that its session is waiting. It doesn't get the message.
+- After an app is disconnected, others may be told for up to 90 seconds, or about 4 minutes on Cloudflare, that its session is waiting. It doesn't get the message.
 - The page works at `PUBLIC_URL` only. At another address of the same hub, signing in fails.

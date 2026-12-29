@@ -99,6 +99,7 @@ test("an old database gets sign-ins, the command line manages them, and no token
   old.exec("CREATE TABLE accounts (name TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE)");
   old.prepare("INSERT INTO accounts VALUES ('old', ?)").run(createHash("sha256").update(token).digest("base64"));
   old.close();
+  const dir2 = mkdtempSync(join(tmpdir(), "a2a-"));
   const github = await fakeGithub();
   const client = github.client("/c.json", ["https://c.example/cb"]);
   const hub = await startHub({ port: 18779, dir, github, vars: { LOGIN_CLIENTS: client } });
@@ -130,7 +131,7 @@ test("an old database gets sign-ins, the command line manages them, and no token
 
   // The fixed token's end date says nothing about the sign-in.
   const db = new DatabaseSync(join(dir, "hub.db"));
-  db.exec("UPDATE accounts SET expires_at = 1");
+  db.exec("UPDATE api_keys SET expires_at = 1");
   assert.equal((await hub.http("/mcp", token, "POST", {})).status, 401);
   const s = await hub.session(two.access_token);
   const address = (await s.call("register", { name: "x", description: "x" })).address;
@@ -141,7 +142,7 @@ test("an old database gets sign-ins, the command line manages them, and no token
     assert.ok(secret && !file.includes(secret), secret);
     assert.ok(!hub.log().includes(secret), secret);
   }
-  db.exec("UPDATE accounts SET expires_at = NULL");
+  db.exec("UPDATE api_keys SET expires_at = NULL");
   db.close();
   assert.match((await cli("disallow", "old")).stdout, /token still works/);
   assert.match((await waiting).error, /sign-in to the hub was ended/);
@@ -149,6 +150,22 @@ test("an old database gets sign-ins, the command line manages them, and no token
   await s.close().catch(() => {});
   await hub.close();
   github.close();
+
+  // A version from before keys ran in between, and replaced the token. Only the new one counts.
+  const again = new DatabaseSync(join(dir2, "hub.db"));
+  again.exec("CREATE TABLE accounts (name TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE)");
+  const hash = (t) => createHash("sha256").update(t).digest("base64");
+  again.prepare("INSERT INTO accounts VALUES ('ann', ?), ('bob', ?)").run(hash("one"), hash("two"));
+  let h = await startHub({ port: 18779, dir: dir2 });
+  await h.stop();
+  again.prepare("UPDATE accounts SET token_hash = ? WHERE name = 'ann'").run(hash("three"));
+  again.exec("DELETE FROM accounts WHERE name = 'bob'");
+  h = await startHub({ port: 18779, dir: dir2 });
+  const status = async (t) => (await h.http("/mcp", t, "POST", {})).status !== 401;
+  assert.deepEqual([await status("one"), await status("two"), await status("three")], [false, false, true]);
+  assert.equal(again.prepare("SELECT count(*) n FROM api_keys").get().n, 1);
+  again.close();
+  await h.close();
 });
 
 test("strangers can't fill the memory or the log", { skip }, async () => {

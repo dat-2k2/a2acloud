@@ -11,6 +11,8 @@ export const LIMITS = {
   wakeAttempts: 3,
   waitSeconds: 50, // Claude cloud sessions run with MCP_TOOL_TIMEOUT=60000
   signInsPerAccount: 50, // the least recently used one is dropped
+  browsersPerAccount: 10, // the oldest one is signed out
+  keysPerAccount: 20,
 };
 
 /** Settings, from the environment on a server and from vars and secrets on Cloudflare. */
@@ -24,7 +26,7 @@ export type Config = {
   LOGIN_CLIENTS?: string; // documents of the clients that may sign people in, separated by commas
   LOGIN_TRIES?: string; CLIENT_TTL_MS?: string; GITHUB_URL?: string; GITHUB_API_URL?: string; // tests replace these
   FIRE_URL_PREFIX?: string;
-  ACCESS_TTL_MS?: string; CODE_TTL_MS?: string; SIGN_IN_TTL_MS?: string; REFRESH_GRACE_MS?: string;
+  ACCESS_TTL_MS?: string; CODE_TTL_MS?: string; SIGN_IN_TTL_MS?: string; BROWSER_TTL_MS?: string; REFRESH_GRACE_MS?: string;
   LEASE_MS?: string; WAKE_COOLDOWN_MS?: string; RETENTION_MS?: string; SESSION_TTL_MS?: string; // tests shorten these
 };
 
@@ -64,7 +66,10 @@ export type Wait = {
 };
 
 /** What a request proved with its token: whom it acts for, and what has to stay in place for that. */
-export type Access = { account: string; tokenHash: string; signIn: null } | { account: string; tokenHash: null; signIn: string };
+export type Access = { account: string; key: string; signIn: null } | { account: string; key: null; signIn: string };
+/** Somebody who is signed in on the account page. */
+export type Browser = { account: string; hash: string; github_id: number; github_login: string };
+export type ApiKey = { id: string; name: string; created_at: number | null; expires_at: number | null; last_used_at: number | null };
 
 /**
  * One client, signed in for one account. Created together with the one-time code, which is then exchanged for tokens.
@@ -79,6 +84,7 @@ export type Tokens = { access_token: string; refresh_token: string; expires_in: 
 
 export type Inbox = { messages: ReturnType<typeof view>[]; more: boolean };
 
+const newKey = () => newToken("a2a_"); // the prefix lets secret scanners recognise a leaked key
 const base64url = (b64: string) => b64.replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 async function newToken(prefix: string) {
   const token = prefix + randomHex(32);
@@ -108,6 +114,7 @@ export class HubCore {
   private accessTtlMs: number;
   private codeTtlMs: number;
   private signInTtlMs: number; // since the last refresh. Longer than a wait, so an idle session stays signed in
+  private browserTtlMs: number;
   private graceMs: number; // how long a refresh token gives the same successor again, for requests that crossed
 
   constructor(host: Host, config: Config) {
@@ -121,6 +128,7 @@ export class HubCore {
     this.accessTtlMs = Number(config.ACCESS_TTL_MS ?? 3_600_000);
     this.codeTtlMs = Number(config.CODE_TTL_MS ?? 5 * 60_000);
     this.signInTtlMs = Number(config.SIGN_IN_TTL_MS ?? 30 * 24 * 3_600_000);
+    this.browserTtlMs = Number(config.BROWSER_TTL_MS ?? 8 * 3_600_000);
     this.graceMs = Number(config.REFRESH_GRACE_MS ?? 60_000);
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS accounts (name TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
@@ -132,9 +140,14 @@ export class HubCore {
       CREATE INDEX IF NOT EXISTS by_account ON sign_ins (account);
       CREATE TABLE IF NOT EXISTS access_tokens (hash TEXT PRIMARY KEY, sign_in TEXT NOT NULL, generation INTEGER NOT NULL, expires_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS by_sign_in ON access_tokens (sign_in);
+      CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, account TEXT NOT NULL, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE,
+        created_at INTEGER, expires_at INTEGER, last_used_at INTEGER,
+        own INTEGER NOT NULL DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS keys_by_account ON api_keys (account);
+      CREATE TABLE IF NOT EXISTS browsers (hash TEXT PRIMARY KEY, account TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS agents (
         address TEXT PRIMARY KEY, account TEXT NOT NULL, description TEXT NOT NULL, last_seen INTEGER NOT NULL,
-        fire_url TEXT, fire_token TEXT, wake_attempts INTEGER NOT NULL DEFAULT 0,
+        fire_url TEXT, fire_token TEXT, fire_key TEXT, wake_attempts INTEGER NOT NULL DEFAULT 0,
         last_wake INTEGER NOT NULL DEFAULT 0, blocked_until INTEGER NOT NULL DEFAULT 0, wake_error TEXT,
         client TEXT, session_ref TEXT);
       CREATE TABLE IF NOT EXISTS waits (
@@ -149,44 +162,65 @@ export class HubCore {
       CREATE INDEX IF NOT EXISTS by_thread ON messages (thread_id, id);
     `);
     // Databases created by earlier versions lack these columns.
-    for (const [table, columns] of Object.entries({ agents: ["client TEXT", "session_ref TEXT"], accounts: ["created_at INTEGER", "expires_at INTEGER", "last_used_at INTEGER", "github_id INTEGER", "github_login TEXT"] })) {
+    for (const [table, columns] of Object.entries({ agents: ["client TEXT", "session_ref TEXT", "fire_key TEXT"], accounts: ["created_at INTEGER", "expires_at INTEGER", "last_used_at INTEGER", "github_id INTEGER", "github_login TEXT"] })) {
       const known = this.sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().map((c) => c.name);
       for (const c of columns) if (!known.includes(c.split(" ")[0])) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${c}`);
     }
     this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS by_github ON accounts (github_id)");
-    // An earlier version that ran in between can have removed accounts without knowing about sign-ins.
+    // Those versions had one token for each account. It becomes the account's only key: if there are others, such a version
+    // ran in between and gave out a new token, which was meant to end what came before.
+    this.host.transaction(() => {
+      for (const a of this.sql.exec<{ name: string; token_hash: string; created_at: number | null; expires_at: number | null; last_used_at: number | null }>(
+        "SELECT * FROM accounts WHERE token_hash <> 'none:' || name").toArray()) {
+        for (const k of this.listKeys(a.name)) this.dropKey(k.id);
+        const id = randomHex(16);
+        this.sql.exec("INSERT INTO api_keys VALUES (?, ?, 'token', ?, ?, ?, ?, 0)", id, a.name, a.token_hash, a.created_at, a.expires_at, a.last_used_at);
+        this.sql.exec("UPDATE agents SET fire_key = ? WHERE account = ? AND fire_url IS NOT NULL", id, a.name);
+        this.sql.exec("UPDATE accounts SET token_hash = 'none:' || name WHERE name = ?", a.name);
+      }
+    });
+    // An earlier version that ran in between can have removed accounts without knowing about these.
     this.sql.exec("DELETE FROM sign_ins WHERE account NOT IN (SELECT name FROM accounts WHERE github_id IS NOT NULL)");
+    this.sql.exec("DELETE FROM browsers WHERE account NOT IN (SELECT name FROM accounts WHERE github_id IS NOT NULL)");
+    this.sql.exec("DELETE FROM api_keys WHERE account NOT IN (SELECT name FROM accounts)");
   }
 
   // ---- accounts -----------------------------------------------------------
 
   /**
-   * Creates the account, or replaces its token. The token is only ever returned here; the hub keeps its hash. Wake triggers
-   * are cleared, because whoever held the old token may have set them.
+   * Creates the account, or ends all its keys, and gives it a new one. The key is only ever returned here; the hub keeps
+   * its hash. Browsers are signed out too: this is the answer to a leak, and they could create the next key.
    */
   async issueToken(name: string, days: number | null = null): Promise<{ token: string; expires_at: number | null }> {
-    // The prefix lets secret scanners recognise a leaked token.
-    const token = "a2a_" + randomHex(32);
-    const hash = await sha256(token);
+    const { token, hash } = await newKey();
     const now = Date.now();
     const expires = days === null ? null : now + days * 24 * 3_600_000;
-    this.sql.exec(
-      `INSERT INTO accounts (name, token_hash, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)
-       ON CONFLICT (name) DO UPDATE SET token_hash = ?2, created_at = ?3, expires_at = ?4, last_used_at = NULL`, name, hash, now, expires);
-    this.sql.exec("UPDATE agents SET fire_url = NULL, fire_token = NULL, wake_error = NULL WHERE account = ?", name);
+    this.host.transaction(() => {
+      this.addAccount(name);
+      for (const { id } of this.listKeys(name)) this.dropKey(id);
+      this.sql.exec("DELETE FROM browsers WHERE account = ?", name);
+      this.sql.exec("INSERT INTO api_keys VALUES (?, ?, 'token', ?, ?, ?, NULL, 0)", randomHex(16), name, hash, now, expires);
+    });
     this.recheckWaiters(name);
     return { token, expires_at: expires };
+  }
+  /** token_hash is left from versions with one token for each account. "none:" is no hash, so nothing matches it. */
+  private addAccount(name: string) {
+    this.sql.exec("INSERT OR IGNORE INTO accounts (name, token_hash, created_at) VALUES (?1, 'none:' || ?1, ?2)", name, Date.now());
   }
 
   listAccounts() {
     const date = (t: number | null) => (t === null ? null : new Date(t).toISOString().slice(0, 10));
-    return this.sql.exec<{ name: string; created_at: number | null; expires_at: number | null; last_used_at: number | null; github_id: number | null; github_login: string | null; n: number }>(
-      `SELECT name, created_at, expires_at, last_used_at, github_id, github_login,
+    return this.sql.exec<{ name: string; last_used_at: number | null; github_id: number | null; github_login: string | null; n: number }>(
+      `SELECT name, last_used_at, github_id, github_login,
          (SELECT count(*) FROM sign_ins WHERE account = name AND refresh_hash IS NOT NULL AND expires_at > ?) n FROM accounts ORDER BY name`, Date.now()).toArray()
-      .map((a) => ({
-        name: a.name, token_created: date(a.created_at), token_expires: date(a.expires_at), last_used: date(a.last_used_at),
-        github: a.github_id === null ? null : `${a.github_login} (${a.github_id})`, sign_ins: a.n,
-      }));
+      .map((a) => {
+        const keys = this.listKeys(a.name); // the newest first
+        return {
+          name: a.name, keys: keys.length, token_created: date(keys[0]?.created_at ?? null), token_expires: date(keys[0]?.expires_at ?? null),
+          last_used: date(a.last_used_at), github: a.github_id === null ? null : `${a.github_login} (${a.github_id})`, sign_ins: a.n,
+        };
+      });
   }
 
   /** Offboarding: removes the account, its agents and every thread it took part in, since replies can quote it. */
@@ -198,6 +232,8 @@ export class HubCore {
       this.sql.exec("DELETE FROM agents WHERE account = ?", name);
       this.dropEmptyThreads();
       this.dropSignIns(name);
+      this.sql.exec("DELETE FROM browsers WHERE account = ?", name);
+      this.sql.exec("DELETE FROM api_keys WHERE account = ?", name);
       return this.sql.exec("DELETE FROM accounts WHERE name = ? RETURNING name", name).toArray().length > 0;
     });
     this.recheckWaiters(name);
@@ -213,11 +249,13 @@ export class HubCore {
 
   async authenticate(token: string): Promise<Access | null> {
     const hash = await sha256(token);
-    const a = this.sql.exec<{ name: string; expires_at: number | null; last_used_at: number | null }>(
-      "SELECT name, expires_at, last_used_at FROM accounts WHERE token_hash = ?", hash).toArray()[0];
-    if (!a || (a.expires_at !== null && a.expires_at <= Date.now())) return null;
-    this.used(a.name, a.last_used_at);
-    return { account: a.name, tokenHash: hash, signIn: null };
+    const now = Date.now();
+    const k = this.sql.exec<{ id: string; account: string; last_used_at: number | null }>(
+      "SELECT id, account, last_used_at FROM api_keys WHERE hash = ? AND (expires_at IS NULL OR expires_at > ?)", hash, now).toArray()[0];
+    if (!k) return null;
+    if ((k.last_used_at ?? 0) < now - 3_600_000) this.sql.exec("UPDATE api_keys SET last_used_at = ? WHERE id = ?", now, k.id);
+    this.used(k.account, this.sql.exec<{ t: number | null }>("SELECT last_used_at t FROM accounts WHERE name = ?", k.account).one().t);
+    return { account: k.account, key: k.id, signIn: null };
   }
   private used(account: string, last: number | null) {
     const now = Date.now();
@@ -231,12 +269,58 @@ export class HubCore {
    */
   ended(a: Access): string | null {
     if (a.signIn !== null) return this.signIn(a.signIn) ? null : "Your sign-in to the hub was ended.";
-    if (!this.count("SELECT count(*) n FROM accounts WHERE name = ? AND token_hash = ?", a.account, a.tokenHash)) return "Your hub token was replaced or removed.";
-    return this.expired(a.account) ? "Your hub token has expired." : null;
+    const k = this.sql.exec<{ expires_at: number | null }>("SELECT expires_at FROM api_keys WHERE id = ?", a.key).toArray()[0];
+    if (!k) return "Your hub token was replaced or removed.";
+    return k.expires_at !== null && k.expires_at <= Date.now() ? "Your hub token has expired." : null;
   }
 
-  private expired(account: string): boolean {
-    return this.count("SELECT count(*) n FROM accounts WHERE name = ? AND expires_at <= ?", account, Date.now()) > 0;
+  // ---- the account page ---------------------------------------------------
+
+  /** Null if this GitHub user is not allowed here. */
+  async startBrowser(github: { id: number; login: string }): Promise<string | null> {
+    const { token, hash } = await newToken("a2s_");
+    const now = Date.now();
+    const account = this.githubAccount(github);
+    if (!account) return null;
+    this.sql.exec("DELETE FROM browsers WHERE expires_at <= ? OR hash IN (SELECT hash FROM browsers WHERE account = ? ORDER BY created_at DESC LIMIT -1 OFFSET ?)",
+      now, account, LIMITS.browsersPerAccount - 1);
+    this.sql.exec("INSERT INTO browsers VALUES (?, ?, ?, ?)", hash, account, now, now + this.browserTtlMs);
+    return token;
+  }
+  async browser(token: string): Promise<Browser | null> {
+    return this.browserByHash(await sha256(token));
+  }
+  async endBrowser(token: string) {
+    this.sql.exec("DELETE FROM browsers WHERE hash = ?", await sha256(token));
+  }
+  private browserByHash(hash: string): Browser | null {
+    return this.sql.exec<Browser>(`SELECT account, hash, github_id, github_login FROM browsers JOIN accounts ON name = account
+      WHERE hash = ? AND browsers.expires_at > ? AND github_id IS NOT NULL`, hash, Date.now()).toArray()[0] ?? null;
+  }
+
+  listKeys(account: string): ApiKey[] {
+    return this.sql.exec<ApiKey>("SELECT id, name, created_at, expires_at, last_used_at FROM api_keys WHERE account = ? ORDER BY created_at DESC, rowid DESC", account).toArray();
+  }
+  /** The page chooses the ID, so that sending a form twice doesn't create two keys. */
+  async createKey(by: Browser, p: { id: string; name: string; days: number | null }): Promise<Result<{ token: string }>> {
+    const { token, hash } = await newKey();
+    const now = Date.now();
+    if (!this.browserByHash(by.hash)) return fail("You were signed out.");
+    if (this.listKeys(by.account).length >= LIMITS.keysPerAccount) return fail(`An account can have ${LIMITS.keysPerAccount} keys. Revoke one first.`);
+    if (this.count("SELECT count(*) n FROM api_keys WHERE id = ?", p.id)) return fail("This key exists already. Its value was shown when it was created. If you don't have it, revoke the key and create another one.");
+    this.sql.exec("INSERT INTO api_keys VALUES (?, ?, ?, ?, ?, ?, NULL, 1)", p.id, by.account, p.name, hash, now, p.days === null ? null : now + p.days * 24 * 3_600_000);
+    return { ok: true, token };
+  }
+  revokeKey(account: string, id: string): boolean {
+    if (!this.count("SELECT count(*) n FROM api_keys WHERE id = ? AND account = ?", id, account)) return false;
+    this.host.transaction(() => this.dropKey(id));
+    this.recheckWaiters(account);
+    return true;
+  }
+  /** The triggers that were set with a key end with it: whoever has the key may have set them. */
+  private dropKey(id: string) {
+    this.sql.exec("DELETE FROM api_keys WHERE id = ?", id);
+    this.sql.exec("UPDATE agents SET fire_url = NULL, fire_token = NULL, fire_key = NULL, wake_error = NULL WHERE fire_key = ?", id);
   }
 
   // ---- signing in ---------------------------------------------------------
@@ -246,24 +330,26 @@ export class HubCore {
     const other = this.sql.exec<{ name: string }>("SELECT name FROM accounts WHERE github_id = ? AND name <> ?", id, name).toArray()[0];
     if (other) return fail(`${login} already signs in as ${other.name}.`);
     if (this.count("SELECT count(*) n FROM accounts WHERE name = ? AND github_id <> ?", name, id)) return fail(`${name} belongs to another GitHub user. Use "disallow" first.`);
-    // An account without a fixed token has something in its place that is no hash, so no token can match it.
-    this.sql.exec(`INSERT INTO accounts (name, token_hash, github_id, github_login) VALUES (?1, 'none:' || ?1, ?2, ?3)
-      ON CONFLICT (name) DO UPDATE SET github_id = ?2, github_login = ?3`, name, id, login);
+    this.addAccount(name);
+    this.sql.exec("UPDATE accounts SET github_id = ?, github_login = ? WHERE name = ?", id, login, name);
     return { ok: true };
   }
 
-  /** Ends every sign-in of the account and allows no new one. Its fixed token, if any, keeps working. */
+  /** Ends every sign-in of the account and every key made on its page, and allows no new one. Keys from the admin keep working. */
   disallowGithub(name: string): boolean {
     const linked = this.host.transaction(() => {
       this.dropSignIns(name);
+      this.sql.exec("DELETE FROM browsers WHERE account = ?", name);
+      for (const { id } of this.sql.exec<{ id: string }>("SELECT id FROM api_keys WHERE account = ? AND own = 1", name).toArray()) this.dropKey(id);
       return this.sql.exec("UPDATE accounts SET github_id = NULL, github_login = NULL WHERE name = ? AND github_id IS NOT NULL RETURNING name", name).toArray().length > 0;
     });
     this.recheckWaiters(name);
     return linked;
   }
 
-  hasToken(name: string): boolean {
-    return this.count("SELECT count(*) n FROM accounts WHERE name = ? AND token_hash NOT LIKE 'none:%' AND (expires_at IS NULL OR expires_at > ?)", name, Date.now()) > 0;
+  /** Whose GitHub account this is. Called in the same step that lets the person in, so an admin's change can't come in between. */
+  private githubAccount(github: { id: number; login: string }): string | null {
+    return this.sql.exec<{ name: string }>("UPDATE accounts SET github_login = ? WHERE github_id = ? RETURNING name", github.login, github.id).toArray()[0]?.name ?? null;
   }
 
   /** The one-time code for a client, or null if this GitHub user is not allowed here. */
@@ -272,13 +358,13 @@ export class HubCore {
     const hash = await sha256(code);
     // From here on nothing can come in between, also not the admin.
     const now = Date.now();
-    const a = this.sql.exec<{ name: string }>("UPDATE accounts SET github_login = ? WHERE github_id = ? RETURNING name", github.login, github.id).toArray()[0];
-    if (!a) return null;
+    const account = this.githubAccount(github);
+    if (!account) return null;
     this.dropOldSignIns();
-    const surplus = this.sql.exec<{ id: string }>("SELECT id FROM sign_ins WHERE account = ? ORDER BY used_at DESC LIMIT -1 OFFSET ?", a.name, LIMITS.signInsPerAccount - 1).toArray();
+    const surplus = this.sql.exec<{ id: string }>("SELECT id FROM sign_ins WHERE account = ? ORDER BY used_at DESC LIMIT -1 OFFSET ?", account, LIMITS.signInsPerAccount - 1).toArray();
     for (const { id } of surplus) this.dropSignIn(id);
     this.sql.exec("INSERT INTO sign_ins (id, account, client_id, redirect_uri, challenge, code_hash, used_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      randomHex(16), a.name, p.client_id, p.redirect_uri, p.challenge, hash, now, now + this.codeTtlMs);
+      randomHex(16), account, p.client_id, p.redirect_uri, p.challenge, hash, now, now + this.codeTtlMs);
     return code;
   }
 
@@ -353,7 +439,7 @@ export class HubCore {
     if (!s || !clients.includes(s.client_id)) return null;
     if (!s.confirmed && t.generation === s.generation) this.sql.exec("UPDATE sign_ins SET confirmed = 1 WHERE id = ?", s.id);
     this.used(s.account, this.sql.exec<{ t: number | null }>("SELECT last_used_at t FROM accounts WHERE name = ?", s.account).one().t);
-    return { account: s.account, tokenHash: null, signIn: s.id };
+    return { account: s.account, key: null, signIn: s.id };
   }
 
   /** Signing out: ends the sign-in that this token belongs to. */
@@ -617,18 +703,22 @@ export class HubCore {
   // ---- waking (routine /fire) ----------------------------------------------
 
   /** Creates the standing role "account/role" if needed. With a null url it stops being woken and expires like a session. */
-  async setWake(account: string, p: { role: string; description?: string; url: string | null; token: string | null }): Promise<Result<{ address: string }>> {
+  async setWake(access: Access, p: { role: string; description?: string; url: string | null; token: string | null }): Promise<Result<{ address: string }>> {
+    const { account, key } = access;
     if (p.url !== null && !(p.url.startsWith((this.config.FIRE_URL_PREFIX ?? FIRE_URL_PREFIX)) && new URL(p.url).href === p.url))
       return fail(`url must start with ${(this.config.FIRE_URL_PREFIX ?? FIRE_URL_PREFIX)}`);
     if (p.token !== null && !this.config.WAKE_KEY) return fail("This hub has no WAKE_KEY, so it can't store routine tokens.");
     const sealed = p.token === null ? null : await seal(this.config.WAKE_KEY!, p.token);
+    // Both the body and the lines above take a while. The key may have ended since.
+    const ended = this.ended(access);
+    if (ended) return fail(ended);
     const address = `${account}/${p.role}`;
     if (!this.agent(address) && this.addressesFull(account)) return fail(`Your account has ${LIMITS.addressesPerAccount} addresses. Unused ones expire after 7 days.`);
     this.sql.exec(
-      `INSERT INTO agents (address, account, description, last_seen, fire_url, fire_token) VALUES (?1, ?2, coalesce(?3, ''), ?4, ?5, ?6)
-       ON CONFLICT (address) DO UPDATE SET description = coalesce(?3, description), last_seen = ?4, fire_url = ?5, fire_token = ?6,
+      `INSERT INTO agents (address, account, description, last_seen, fire_url, fire_token, fire_key) VALUES (?1, ?2, coalesce(?3, ''), ?4, ?5, ?6, ?7)
+       ON CONFLICT (address) DO UPDATE SET description = coalesce(?3, description), last_seen = ?4, fire_url = ?5, fire_token = ?6, fire_key = ?7,
          wake_attempts = 0, blocked_until = 0, wake_error = NULL`,
-      address, account, p.description ?? null, Date.now(), p.url, sealed);
+      address, account, p.description ?? null, Date.now(), p.url, sealed, p.url === null ? null : key);
     await this.armAlarm(); // mail may already be waiting
     return { ok: true, address };
   }
@@ -651,7 +741,8 @@ export class HubCore {
     return Math.max(t, a.last_wake + this.cooldownMs, a.blocked_until);
   }
   private wakeable(): Agent[] {
-    return this.sql.exec<Agent>("SELECT * FROM agents WHERE fire_url IS NOT NULL").toArray().filter((a) => !this.expired(a.account));
+    return this.sql.exec<Agent>(`SELECT * FROM agents WHERE fire_url IS NOT NULL
+      AND fire_key IN (SELECT id FROM api_keys WHERE expires_at IS NULL OR expires_at > ?)`, Date.now()).toArray();
   }
   private async armAlarm() {
     const oldest = this.sql.exec<{ created_at: number }>("SELECT created_at FROM messages ORDER BY id LIMIT 1").toArray()[0];

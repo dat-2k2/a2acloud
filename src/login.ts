@@ -6,10 +6,11 @@ import type { Config, HubCore } from "./hub.ts";
 
 const CLAUDE = "https://claude.ai/oauth/mcp-oauth-client-metadata,https://claude.ai/oauth/claude-code-client-metadata";
 const LOOPBACK = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?(?=\/)/;
+const BROWSER_S = 8 * 3600; // the hub ends the session at the same time
 const COOKIE_MS = 10 * 60_000; // as long as GitHub's code lasts
 const MAX_COOKIE = 3900; // browsers drop cookies over 4096 bytes
 
-type Settings = { origin: string; resource: string; id: string; secret: string; clients: string[]; tries: number; clientTtl: number; github: string; api: string };
+export type Settings = { origin: string; resource: string; id: string; secret: string; clients: string[]; tries: number; clientTtl: number; github: string; api: string };
 
 const localhost = (u: URL) => ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
 const secure = (s: string) => URL.canParse(s) && (new URL(s).protocol === "https:" || (new URL(s).protocol === "http:" && localhost(new URL(s))));
@@ -68,7 +69,7 @@ export async function handleLogin(req: Request, url: URL, hub: HubCore, s: Setti
 type Ask = { client_id: string; name: string; redirect_uri: string; challenge: string; state: string | null };
 
 /** Something that is shown to the person instead of being sent to the client. */
-class Refusal extends Error {
+export class Refusal extends Error {
   status: number;
   constructor(message: string, status = 400) { super(message); this.status = status; }
 }
@@ -100,10 +101,10 @@ const forThisHub = (p: URLSearchParams, s: Settings) => {
 };
 
 /** Back to the client, with a code or an error. */
-function back(ask: Ask, s: Settings, params: Record<string, string>, headers: Record<string, string> = {}) {
+function back(ask: Ask, s: Settings, params: Record<string, string>, cookies: string[] = []) {
   const to = new URL(ask.redirect_uri);
   for (const [k, v] of Object.entries({ ...params, ...(ask.state === null ? {} : { state: ask.state }), iss: s.origin })) to.searchParams.set(k, v);
-  return new Response(null, { status: 303, headers: { location: to.href, ...NO_STORE, ...headers } });
+  return redirect(to.href, cookies);
 }
 
 const Document = z.object({
@@ -135,7 +136,7 @@ async function fetchDocument(client_id: string): Promise<Client> {
 
 // ---- in the browser -----------------------------------------------------------
 
-const cookies = (s: Settings) => {
+export const cookies = (s: Settings) => {
   const https = s.origin.startsWith("https:"); // http only happens on localhost, for trying things out
   const name = (n: string) => (https ? `__Host-a2a-${n}` : `a2a-${n}`);
   return {
@@ -145,20 +146,28 @@ const cookies = (s: Settings) => {
       return old.length < 3 ? [] : old.map((c) => `${c}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${https ? "; Secure" : ""}`);
     },
     get: (req: Request, n: string) => req.headers.get("cookie")?.split(/; */).find((c) => c.startsWith(name(n) + "="))?.slice(name(n).length + 1),
-    set: (n: string, value: string, seconds: number) => ({ "set-cookie": `${name(n)}=${value}; Path=/; Max-Age=${seconds}; HttpOnly; SameSite=Lax${https ? "; Secure" : ""}` }),
+    set: (n: string, value: string, seconds: number) => `${name(n)}=${value}; Path=/; Max-Age=${seconds}; HttpOnly; SameSite=Lax${https ? "; Secure" : ""}`,
   };
 };
 
 const FIELDS = ["response_type", "client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "resource"];
+
+/** For forms that somebody can send before signing in. Another site can send them too, but can't know or set the cookie. */
+export function formSecret(req: Request, s: Settings) {
+  const had = cookies(s).get(req, "form"); // kept, so that two open tabs both work
+  const secret = had && /^[0-9a-f]{64}$/.test(had) ? had : randomHex(32);
+  return { field: `<input type="hidden" name="form_secret" value="${secret}">`, cookie: cookies(s).set("form", secret, 3600) };
+}
+export function checkFormSecret(req: Request, p: URLSearchParams | null, s: Settings): asserts p is URLSearchParams {
+  if (!p?.get("form_secret") || new Set(p.keys()).size !== [...p.keys()].length || p.get("form_secret") !== cookies(s).get(req, "form")) throw new Refusal("This page has expired. Please start again.", 403);
+}
 
 /** Asks before GitHub does: GitHub only knows the hub, not the client behind it. */
 async function authorize(req: Request, p: URLSearchParams, s: Settings): Promise<Response> {
   try {
     const ask = await check(p, s);
     if (ask instanceof Response) return ask;
-    const jar = cookies(s);
-    const had = jar.get(req, "form"); // kept, so that two open tabs both work
-    const secret = had && /^[0-9a-f]{64}$/.test(had) ? had : randomHex(32);
+    const { field, cookie } = formSecret(req, s);
     // Only what is known. Anything else in the link, such as a "decision", could answer for the person.
     const fields = FIELDS.filter((k) => p.has(k)).map((k) => `<input type="hidden" name="${k}" value="${esc(p.get(k)!)}">`).join("");
     const to = new URL(ask.redirect_uri);
@@ -167,59 +176,62 @@ async function authorize(req: Request, p: URLSearchParams, s: Settings): Promise
       <p>After you sign in, you are sent to <b>${esc(to.host)}</b>.${localhost(to) ? " That is a program on this computer, and the hub can't tell which one." : ""}</p>
       <p><b>Only continue if you started this yourself, just now.</b> If somebody sent you a link to this page, cancel.</p>
       <p>GitHub only tells the hub who you are.</p>
-      <form method="post" action="/oauth/authorize">${fields}<input type="hidden" name="form_secret" value="${secret}">
-        <button name="decision" value="allow">Continue with GitHub</button> <button name="decision" value="deny" class="plain">Cancel</button></form>`,
-      jar.set("form", secret, 3600));
+      <form method="post" action="/oauth/authorize">${fields}${field}
+        <button class="main" name="decision" value="allow">Continue with GitHub</button> <button name="decision" value="deny">Cancel</button></form>`,
+      [cookie]);
   } catch (e) { return refused(e); }
 }
 
 async function approve(req: Request, s: Settings): Promise<Response> {
   try {
     const p = await form(req);
-    const jar = cookies(s);
-    const secret = p?.get("form_secret");
-    // Another site can send this form, but can't know or set the cookie.
-    if (!p || new Set(p.keys()).size !== [...p.keys()].length || !secret || secret !== jar.get(req, "form")) throw new Refusal("This page has expired. Start again in your app.", 403);
+    checkFormSecret(req, p, s);
     const decision = p.get("decision");
     p.delete("form_secret");
     p.delete("decision");
     const ask = await check(p, s);
     if (ask instanceof Response) return ask;
     if (decision !== "allow") return back(ask, s, { error: "access_denied" });
-    const state = randomHex(32);
-    const verifier = randomHex(32);
-    const cookie = await seal(await cookieKey(s), JSON.stringify({ ask, state, verifier, until: Date.now() + COOKIE_MS } satisfies Pending));
-    if (cookie.length > MAX_COOKIE) return back(ask, s, { error: "invalid_request", error_description: "state is too long" });
-    const github = new URL(`${s.github}/login/oauth/authorize`);
-    github.search = String(new URLSearchParams({
-      client_id: s.id, redirect_uri: `${s.origin}/oauth/callback`, state, allow_signup: "false",
-      code_challenge: base64url(await sha256(verifier)), code_challenge_method: "S256",
-    }));
-    const headers = new Headers({ location: github.href, ...NO_STORE, ...jar.set(loginCookie(state), cookie, COOKIE_MS / 1000) });
-    for (const c of jar.tidy(req)) headers.append("set-cookie", c);
-    return new Response(null, { status: 303, headers });
+    return await toGithub(req, ask, s) ?? back(ask, s, { error: "invalid_request", error_description: "state is too long" });
   } catch (e) { return refused(e); }
+}
+
+/** Without an ask, the person signs in to the account page. Null if the request doesn't fit in a cookie. */
+export async function toGithub(req: Request, ask: Ask | null, s: Settings): Promise<Response | null> {
+  const state = randomHex(32);
+  const verifier = randomHex(32);
+  const cookie = await seal(await cookieKey(s), JSON.stringify({ ask, state, verifier, until: Date.now() + COOKIE_MS } satisfies Pending));
+  if (cookie.length > MAX_COOKIE) return null;
+  const github = new URL(`${s.github}/login/oauth/authorize`);
+  github.search = String(new URLSearchParams({
+    client_id: s.id, redirect_uri: `${s.origin}/oauth/callback`, state, allow_signup: "false",
+    code_challenge: base64url(await sha256(verifier)), code_challenge_method: "S256",
+  }));
+  return redirect(github.href, [cookies(s).set(loginCookie(state), cookie, COOKIE_MS / 1000), ...cookies(s).tidy(req)]);
 }
 
 /** One for each sign-in, so that two at the same time both work. */
 const loginCookie = (state: string) => `login-${state.slice(0, 16)}`;
-type Pending = { ask: Ask; state: string; verifier: string; until: number };
+type Pending = { ask: Ask | null; state: string; verifier: string; until: number };
 const cookieKey = (s: Settings) => sha256(`a2acloud login cookie:${s.secret}`);
 
 /** The person comes back from GitHub. The cookie shows that this browser approved the request. */
 async function callback(req: Request, p: URLSearchParams, hub: HubCore, s: Settings, from: string): Promise<Response> {
   const jar = cookies(s);
   const state = p.get("state") ?? "";
-  if (!/^[0-9a-f]{64}$/.test(state)) return refused(new Refusal("This isn't an answer from GitHub. Start again in your app."));
-  const done = jar.set(loginCookie(state), "", 0);
+  if (!/^[0-9a-f]{64}$/.test(state)) return refused(new Refusal("This isn't an answer from GitHub. Please start again."));
+  const done = [jar.set(loginCookie(state), "", 0)];
   try {
     const pending = await open(await cookieKey(s), jar.get(req, loginCookie(state)) ?? "").then((t) => JSON.parse(t) as Pending).catch(() => null);
-    if (!pending || pending.until <= Date.now() || state !== pending.state) throw new Refusal("This sign-in wasn't started in this browser, or it took too long. Start again in your app.", 403);
+    if (!pending || pending.until <= Date.now() || state !== pending.state) throw new Refusal("This sign-in wasn't started in this browser, or it took too long. Please start again.", 403);
     const code = p.get("code");
-    if (!code) return back(pending.ask, s, { error: "access_denied", error_description: "GitHub did not confirm the sign-in" }, done);
+    if (!code && !pending.ask) return redirect("/account", done);
+    if (!code) return back(pending.ask!, s, { error: "access_denied", error_description: "GitHub did not confirm the sign-in" }, done);
     const user = await askGithub(code, pending.verifier, s, from);
-    const ours = await hub.startSignIn(user, pending.ask);
+    const ours = pending.ask ? await hub.startSignIn(user, pending.ask) : await hub.startBrowser(user);
     if (!ours) throw new Refusal(`${user.login} (GitHub ID ${user.id}) isn't allowed on this hub. Ask its owner to allow you.`, 403);
+    if (!pending.ask) await hub.endBrowser(jar.get(req, "session") ?? "");
+    if (!pending.ask) return redirect("/account", [...done, jar.set("session", ours, BROWSER_S)]);
     return back(pending.ask, s, { code: ours }, done);
   } catch (e) { return refused(e, done); }
 }
@@ -262,7 +274,7 @@ async function askGithub(code: string, code_verifier: string, s: Settings, from:
     }));
     return GithubUser.parse(await call(`${s.api}/user`, { headers: { ...headers, authorization: `Bearer ${access_token}` } }));
   } catch {
-    throw new Refusal("GitHub didn't confirm who you are. Start again in your app.", 502);
+    throw new Refusal("GitHub didn't confirm who you are. Please start again.", 502);
   } finally {
     asking--;
   }
@@ -288,7 +300,7 @@ async function token(req: Request, hub: HubCore, s: Settings): Promise<Response>
 
 const NO_STORE = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
 const base64url = (b64: string) => b64.replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-const esc = (t: string) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+export const esc = (t: string) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** Null when there is more than the limit. */
 export async function limited(body: ReadableStream<Uint8Array> | null, max: number): Promise<string | null> {
@@ -301,22 +313,41 @@ export async function limited(body: ReadableStream<Uint8Array> | null, max: numb
   }
   return text;
 }
-async function form(req: Request): Promise<URLSearchParams | null> {
+export async function form(req: Request): Promise<URLSearchParams | null> {
   if (!req.headers.get("content-type")?.startsWith("application/x-www-form-urlencoded")) return null;
   const body = await limited(req.body, 16 * 1024);
   return body === null ? null : new URLSearchParams(body);
 }
 
-function refused(e: unknown, headers?: Record<string, string>): Response {
+export function refused(e: unknown, cookies?: string[]): Promise<Response> {
   if (!(e instanceof Refusal)) throw e;
-  return page(e.status, "That didn't work", `<p>${esc(e.message)}</p>`, headers);
+  return page(e.status, "That didn't work", `<p>${esc(e.message)}</p>`, cookies);
 }
-// No form-action: browsers apply it to every redirect after the form, and the last one goes to the client.
-function page(status: number, title: string, body: string, headers: Record<string, string> = {}): Response {
+export function redirect(location: string, cookies: string[] = []): Response {
+  return new Response(null, { status: 303, headers: [["location", location], ...Object.entries(NO_STORE), ...cookies.map((c) => ["set-cookie", c] as [string, string])] });
+}
+
+const STYLE = `
+:root{color-scheme:light dark;--line:light-dark(#d0d0d0,#4a4a4a);--soft:light-dark(#595959,#adadad);--bad:light-dark(#a40e0e,#ff8a80)}
+body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;overflow-wrap:anywhere}
+body.wide{max-width:56rem;margin-top:1.5rem}
+h1{font-size:1.5rem}h2{font-size:1.125rem;margin:2.5rem 0 .25rem}p{margin:.5rem 0}.soft{color:var(--soft)}.bad{color:var(--bad)}
+table{width:100%;border-collapse:collapse;margin:.75rem 0}th,td{text-align:left;vertical-align:top;padding:.5rem .75rem .5rem 0;border-bottom:1px solid var(--line)}
+th{font-weight:600;font-size:.875rem}th:last-child,td:last-child{text-align:right;padding-right:0}td{vertical-align:middle}td form{margin:0}
+button,input,select{font:inherit;padding:.4rem .75rem;border:1px solid var(--line);border-radius:4px;background:Canvas;color:CanvasText}
+button{cursor:pointer;white-space:nowrap}button.main{background:CanvasText;color:Canvas;border-color:CanvasText}button.danger{color:var(--bad);border-color:var(--bad)}
+:focus-visible{outline:3px solid Highlight;outline-offset:2px}label{display:inline-block;margin:0 1rem .5rem 0}label input,label select{display:block;max-width:100%;box-sizing:border-box}
+.key{display:block;font:1rem/1.5 ui-monospace,monospace;padding:.75rem;border:1px solid var(--line);user-select:all}
+@media(max-width:40rem){thead{position:absolute;clip-path:inset(50%)}tr{display:block;padding:.5rem 0;border-bottom:1px solid var(--line)}
+td{display:block;border:0;padding:.1rem 0}td:last-child{text-align:left;padding-top:.4rem}td[data-l]::before{content:attr(data-l) ": ";color:var(--soft)}button{min-height:2.75rem}}`;
+let styleHash: string | undefined;
+
+/** "own" is for pages whose forms stay on the hub. The others must not say so: browsers apply it to every redirect after a form. */
+export async function page(status: number, title: string, body: string, cookies: string[] = [], own = false): Promise<Response> {
+  styleHash ??= await sha256(STYLE);
   return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title} · a2acloud</title>
-<style>body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:10vh auto;padding:0 1rem;color:#1a1a1a;background:#fff;overflow-wrap:anywhere}
-button{font:inherit;padding:.6rem 1rem;border:1px solid #1a1a1a;border-radius:.4rem;background:#1a1a1a;color:#fff;cursor:pointer}.plain{background:#fff;color:#1a1a1a}</style>
-<h1>${title}</h1>${body}`, { status, headers: {
-    "content-type": "text/html; charset=utf-8", "x-frame-options": "DENY", "x-content-type-options": "nosniff",
-    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'", ...NO_STORE, ...headers } });
+<style>${STYLE}</style><body${own ? ' class="wide"' : ""}><main><h1>${title}</h1>${body}</main>`, { status, headers: [
+    ["content-type", "text/html; charset=utf-8"], ["x-frame-options", "DENY"], ["x-content-type-options", "nosniff"],
+    ["content-security-policy", `default-src 'none'; style-src 'sha256-${styleHash}'; frame-ancestors 'none'; base-uri 'none'${own ? "; form-action 'self'" : ""}`],
+    ...Object.entries(NO_STORE), ...cookies.map((c) => ["set-cookie", c] as [string, string])] });
 }

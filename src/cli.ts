@@ -7,9 +7,9 @@ const { ADMIN_TOKEN, GITHUB_API_URL = "https://api.github.com", PORT = "8787", H
 const usage = `Usage:
   node src/cli.ts list
   node src/cli.ts add <name> [--days 90]       create an account and show its token once
-  node src/cli.ts replace <name> [--days 90]   give an account a new token; the old one stops at once
+  node src/cli.ts replace <name> [--days 90]   give an account a new token; all its keys so far stop at once
   node src/cli.ts allow <name> <github-user>   let a GitHub user sign in as this account, which is created if needed; --yes doesn't ask
-  node src/cli.ts disallow <name>              end the sign-ins of an account at once; its token keeps working
+  node src/cli.ts disallow <name>              end the sign-ins of an account at once, and the keys it made on its page
   node src/cli.ts remove <name>                delete an account and every conversation it took part in`;
 
 async function call(method: string, body?: object, path = "accounts") {
@@ -35,15 +35,16 @@ const { command, name, user, days, yes } = (() => {
     return fail(usage);
   }
 })();
-const accounts = async () => (await call("GET")) as unknown as { name: string; sign_ins: number }[];
+const accounts = async () => (await call("GET")) as unknown as { name: string; keys: number; sign_ins: number }[];
 
 if (command === "list" && !name) console.table(await accounts());
 else if ((command === "add" || command === "replace") && name) {
-  const exists = (await accounts()).some((a) => a.name === name);
-  if (exists !== (command === "replace")) fail(exists ? `${name} already exists. Use "replace" to give it a new token.` : `There is no account ${name}. Use "add".`);
+  const account = (await accounts()).find((a) => a.name === name);
+  // Somebody who only signs in with GitHub has no token yet.
+  if (command === "add" ? account?.keys : !account) fail(account ? `${name} already exists. Use "replace" to give it a new token.` : `There is no account ${name}. Use "add".`);
   const { token, expires_at } = await call("POST", { name, days });
   console.log(`Token for ${name}, shown only once${expires_at ? `, valid until ${new Date(expires_at as number).toISOString().slice(0, 10)}` : ""}:\n\n${token}\n`);
-  if ((await accounts()).find((a) => a.name === name)?.sign_ins) console.log(`The sign-ins with GitHub go on. "disallow" ends them.`);
+  if ((await accounts()).find((a) => a.name === name)?.sign_ins) console.log(`Its connected apps go on. "disallow" ends them.`);
 } else if (command === "remove" && name) {
   const { removed } = await call("DELETE", { name });
   if (!removed) fail(`There is no account ${name}.`);

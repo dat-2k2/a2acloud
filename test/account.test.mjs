@@ -1,0 +1,197 @@
+// The account page, and the attacks listed in docs/account-page.md.
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { browser, fakeGithub, sleep, startHub, until } from "./harness.mjs";
+
+let github, hub, client;
+before(async () => {
+  github = await fakeGithub();
+  client = github.client("/app.json", ["https://app.example/cb"], { client_name: "Test <App>" });
+  hub = await startHub({ port: 18795, github, vars: { LOGIN_CLIENTS: client } });
+  for (const [name, id] of [["ann", 1], ["ben", 2]]) await hub.http("/admin/github", hub.admin, "PUT", { name, id, login: `${name}-gh` });
+});
+after(async () => { await hub?.close(); github?.close(); });
+const works = async (token) => (await hub.http("/mcp", token, "POST", {})).status !== 401;
+
+/** Signs in on the page and returns the browser. */
+async function visit(id, login) {
+  const b = browser(hub);
+  const first = await b.go("/account");
+  github.user = { id, login };
+  const away = await b.post("/account", { ...b.fields(first.html), action: "sign-in" });
+  assert.equal(away.status, 303);
+  const back = await b.go((await fetch(away.to, { redirect: "manual" })).headers.get("location"));
+  b.last = back;
+  b.act = async (p) => b.post("/account", { secret: b.fields((await b.go("/account")).html).secret, ...p });
+  return b;
+}
+const ann = () => visit(1, "ann-gh");
+const ben = () => visit(2, "ben-gh");
+let n = 0;
+const newId = () => (++n).toString(16).padStart(32, "0");
+const create = async (b, name = "ci", days = "30") => {
+  const r = await b.act({ action: "create-key", id: newId(), name, days });
+  return { ...r, key: r.html.match(/a2a_[0-9a-f]{64}/)?.[0] };
+};
+/** The ID in the row that contains this text. */
+const idOf = (html, text) => html.split("<tr").find((row) => row.includes(text))?.match(/name="id" value="([^"]+)"/)[1];
+
+test("someone who is allowed signs in and sees their own account; nobody else gets in", async () => {
+  const b = await ann();
+  assert.deepEqual([b.last.status, b.last.to], [303, "/account"]);
+  assert.match((await b.go("/account")).html, /You are <b>ann<\/b>.*<b>ann-gh<\/b>/);
+  const stranger = await visit(99, "ann-gh");
+  assert.equal(stranger.last.status, 403);
+  assert.ok((await stranger.go("/account")).html.includes("Sign in with GitHub"));
+});
+
+test("a key is shown once, works until it is revoked, and then ends its waits", async () => {
+  const b = await ann();
+  const { key, html } = await create(b, "build & <deploy>");
+  assert.match(html, /build &#38; &#60;deploy&#62;/);
+  const list = (await b.go("/account")).html;
+  assert.ok(list.includes("build &#38; &#60;deploy&#62;") && !list.includes(key) && !list.includes("<deploy>"));
+  const s = await hub.session(key);
+  const address = (await s.call("register", { name: "x", description: "x" })).address;
+  const waiting = s.call("wait_for_message", { as: address });
+  await until(async () => (await s.call("list_agents"))[0].reachable === "now");
+  const id = idOf(list, "build &");
+  const ask = await b.act({ action: "revoke-key", id });
+  assert.match(ask.html, /Revoke this key\?/);
+  assert.equal(await works(key), true, "asking changes nothing");
+  assert.equal((await b.act({ action: "revoke-key", id, sure: "yes" })).to, "/account");
+  assert.match((await waiting).error, /replaced or removed/);
+  assert.equal(await works(key), false);
+  await s.close().catch(() => {});
+});
+
+test("sending the form twice makes one key, and the number of keys is limited", async () => {
+  const b = await ann();
+  const id = newId();
+  const twice = await Promise.all([1, 2].map(() => b.act({ action: "create-key", id, name: "twice", days: "" })));
+  assert.deepEqual(twice.map((r) => r.status).sort(), [200, 409]);
+  let made = 0;
+  while ((await create(b, `k${made}`)).key) made++;
+  assert.ok(made < 20);
+  assert.match((await create(b)).html, /20 keys/);
+  await hub.account("ann"); // the admin's "replace" ends them all
+  const c = await ann();
+  assert.equal((await c.go("/account")).html.match(/value="revoke-key"/g).length, 1);
+  for (const [name, days] of [["", "30"], ["x".repeat(61), "30"], ["a\nb", "30"], ["x", "0"], ["x", "1.5"], ["x", "9999"], ["x", "soon"]])
+    assert.equal((await create(c, name, days)).status, 400, `${name} ${days}`);
+});
+
+test("the token an admin made is a key like the others", async () => {
+  const b = await ben();
+  const token = await hub.account("ben");
+  const again = await ben(); // replacing signs browsers out, since they could make the next key
+  assert.ok((await b.go("/account")).html.includes("Sign in with GitHub"));
+  const id = idOf((await again.go("/account")).html, ">token<");
+  assert.equal(await works(token), true);
+  await again.act({ action: "revoke-key", id, sure: "yes" });
+  assert.equal(await works(token), false);
+  await hub.restart();
+  assert.equal(await works(token), false, "and it stays revoked");
+});
+
+test("disallowing someone ends the page and the keys they made, but not the admin's", async () => {
+  const token = await hub.account("ben");
+  const b = await ben();
+  const { key } = await create(b);
+  assert.equal(await works(key), true);
+  await hub.http("/admin/github", hub.admin, "DELETE", { name: "ben" });
+  assert.deepEqual([await works(key), await works(token)], [false, true]);
+  assert.ok((await b.go("/account")).html.includes("Sign in with GitHub"));
+  assert.equal((await b.post("/account", { action: "create-key", id: newId(), name: "x", days: "" })).status, 403);
+  await hub.http("/admin/github", hub.admin, "PUT", { name: "ben", id: 2, login: "ben-gh" });
+});
+
+test("a trigger ends with the key that set it, also when the key is revoked while the request arrives", async () => {
+  const b = await ann();
+  const { key } = await create(b, "waker");
+  const wake = { role: "worker", description: "w", url: "https://api.anthropic.com/v1/claude_code/routines/t/fire", token: "t" };
+  assert.equal((await hub.http("/wake", key, "PUT", wake)).status, 200);
+  const other = await hub.session(await hub.account("cleo"));
+  const how = async () => (await other.call("list_agents")).find((a) => a.address === "ann/worker").reachable;
+  assert.equal(await how(), "starts_new_session");
+  let send;
+  const body = new ReadableStream({ start(c) { send = c; } });
+  const slow = fetch(hub.url + "/wake", { method: "PUT", duplex: "half", body, headers: { authorization: `Bearer ${key}` } });
+  send.enqueue(new TextEncoder().encode(JSON.stringify(wake).slice(0, 10)));
+  await sleep(200);
+  await b.act({ action: "revoke-key", id: idOf((await b.go("/account")).html, ">waker<"), sure: "yes" });
+  assert.equal(await how(), "when_it_checks");
+  send.enqueue(new TextEncoder().encode(JSON.stringify(wake).slice(10))); send.close();
+  assert.equal((await slow).status, 400);
+  assert.equal(await how(), "when_it_checks");
+  await other.close();
+});
+
+test("one person can't reach another's keys by changing an ID", async () => {
+  const a = await ann();
+  const { key } = await create(a, "mine");
+  const id = idOf((await a.go("/account")).html, ">mine<");
+  const b = await ben();
+  assert.ok(!(await b.go("/account")).html.includes(">mine<"));
+  for (const sure of ["", "yes"]) assert.equal((await b.act({ action: "revoke-key", id, sure })).status, 404);
+  assert.equal((await b.act({ action: "create-key", id, name: "same id", days: "" })).status, 409);
+  assert.equal(await works(key), true);
+});
+
+test("another site can't change anything, and a GET doesn't either", async () => {
+  const b = await ann();
+  const { key } = await create(b, "csrf");
+  const id = idOf((await b.go("/account")).html, ">csrf<");
+  const others = b.fields((await (await ben()).go("/account")).html).secret;
+  const p = { action: "revoke-key", id, sure: "yes" };
+  for (const secret of [{}, { secret: "" }, { secret: "x" }, { secret: others }]) assert.equal((await b.post("/account", { ...p, ...secret })).status, 403);
+  await b.go("/account?" + new URLSearchParams(p));
+  const json = await b.go("/account", { method: "POST", headers: { "content-type": "text/plain" }, body: new URLSearchParams(p).toString() });
+  assert.equal(json.status, 403);
+  assert.equal(await works(key), true);
+  assert.equal((await browser(hub).post("/account", { action: "sign-in" })).status, 403);
+});
+
+test("a key or an access token doesn't open the page", async () => {
+  const b = await ann();
+  const { key } = await create(b, "stolen");
+  for (const init of [{ headers: { authorization: `Bearer ${key}` } }, { headers: { cookie: `a2a-session=${key}` } }])
+    assert.ok((await (await fetch(hub.url + "/account", init)).text()).includes("Sign in with GitHub"));
+  const cookie = b.jar.get("a2a-session");
+  assert.equal(await works(cookie), false, "and the page's cookie doesn't open the tools");
+});
+
+test("the cookie is new at every sign-in, and a planted one opens nothing", async () => {
+  const b = browser(hub);
+  const planted = "a2s_" + "7".repeat(64);
+  b.jar.set("a2a-session", planted);
+  assert.ok((await b.go("/account")).html.includes("Sign in with GitHub"));
+  const [one, two] = [await ann(), await ann()];
+  const set = one.last.headers.getSetCookie().find((c) => c.startsWith("a2a-session="));
+  assert.match(set, /^a2a-session=a2s_[0-9a-f]{64}; Path=\/; Max-Age=28800; HttpOnly; SameSite=Lax$/);
+  assert.notEqual(one.jar.get("a2a-session"), two.jar.get("a2a-session"));
+});
+
+test("the page allows no scripts and no frames", async () => {
+  const b = await ann();
+  const r = await b.go("/account");
+  assert.match(r.headers.get("content-security-policy"), /^default-src 'none'; style-src 'sha256-[^']+'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'$/);
+  assert.deepEqual([r.headers.get("x-frame-options"), r.headers.get("cache-control")], ["DENY", "no-store"]);
+  assert.ok(!/<script|\son\w+=|style=/i.test(r.html));
+  const out = await browser(hub).go("/account");
+  assert.ok(!out.headers.get("content-security-policy").includes("form-action"), "signing in leads to GitHub");
+});
+
+test("a session on the page ends by itself, and without GitHub settings there is no page", async () => {
+  const h = await startHub({ port: 18797, github, vars: { BROWSER_TTL_MS: 300 } });
+  await h.http("/admin/github", h.admin, "PUT", { name: "ann", id: 1, login: "a" });
+  const saved = hub; hub = h;
+  const b = await ann();
+  await sleep(400);
+  assert.ok((await b.go("/account")).html.includes("Sign in with GitHub"));
+  hub = saved;
+  await h.close();
+  const plain = await startHub({ port: 18797 });
+  assert.equal((await fetch(plain.url + "/account")).status, 401);
+  await plain.close();
+});

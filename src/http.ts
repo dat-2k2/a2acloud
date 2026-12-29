@@ -2,6 +2,7 @@ import { createMcpHandler } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { sha256 } from "./crypto.ts";
 import type { Config, HubCore } from "./hub.ts";
+import { handleAccount } from "./account.ts";
 import { challenge, handleLogin, limited, loginSettings } from "./login.ts";
 import { buildServer, text } from "./mcp.ts";
 
@@ -29,7 +30,7 @@ export async function handle(req: Request, hub: HubCore, config: Config, from: s
   if (url.pathname === "/health") return json({ ok: true });
   const login = loginSettings(config);
   if (login) {
-    const answer = await handleLogin(req, url, hub, login, from);
+    const answer = await handleLogin(req, url, hub, login, from) ?? await handleAccount(req, url, hub, login);
     if (answer) return answer;
   }
   const refuse = (error: string, invalid = true) =>
@@ -59,7 +60,7 @@ export async function handle(req: Request, hub: HubCore, config: Config, from: s
     }
     const p = Account.safeParse(body);
     if (req.method !== "DELETE" || !p.success) return json({ error: "bad request" }, 400);
-    return json({ removed: hub.disallowGithub(p.data.name), has_token: hub.hasToken(p.data.name) });
+    return json({ removed: hub.disallowGithub(p.data.name), has_token: hub.listKeys(p.data.name).some((k) => k.expires_at === null || k.expires_at > Date.now()) });
   }
 
   // A sign-in is for the tools only. Triggers outlive it, so setting them takes the account's fixed token.
@@ -81,7 +82,7 @@ export async function handle(req: Request, hub: HubCore, config: Config, from: s
   if (url.pathname === "/wake" && req.method === "PUT") {
     const p = Wake.safeParse(await readJson(req));
     if (!p.success) return json({ error: p.error.issues[0].message }, 400);
-    const r = await hub.setWake(access.account, p.data);
+    const r = await hub.setWake(access, p.data);
     return json(r, r.ok ? 200 : 400);
   }
   return json({ error: "not found" }, 404);

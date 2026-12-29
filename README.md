@@ -28,8 +28,9 @@ docker compose up -d
 ```
 
 Caddy gets the certificate by itself. Already have a reverse proxy? Run only the hub, and point the proxy to port 8787. Add
-`PUBLIC_URL=https://hub.example.com` to `.env`. The proxy must pass responses through without buffering, allow them to take a minute, and set or extend
-`X-Forwarded-For`: without it, all visitors share one limit for wrong attempts.
+`PUBLIC_URL=https://hub.example.com` to `.env`. The proxy must pass responses through without buffering, allow them to take a minute, and send http visitors
+on to https. It should also send `X-Forwarded-Proto`, and set or extend `X-Forwarded-For`: without the second, all visitors share one limit for wrong
+attempts.
 
 ```bash
 docker build -t a2acloud .
@@ -44,6 +45,7 @@ Without Docker, with Node 22.18 or later: `npm ci --omit=dev`, then `ADMIN_TOKEN
 Works on the free plan, without a server of your own:
 
 ```bash
+git clone https://github.com/dat-2k2/a2acloud && cd a2acloud
 npm ci
 npx wrangler deploy
 npx wrangler secret put ADMIN_TOKEN    # paste the output of: openssl rand -hex 32
@@ -55,7 +57,9 @@ Your data stays: the hub upgrades its own database when it starts. Waiting sessi
 
 - **Docker:** `git pull && docker compose up -d --build`
 - **Cloudflare:** `git pull && npm ci && npx wrangler deploy`. Or connect your fork under **Workers > Settings > Builds** with `production` as its
-  branch: publishing a release then deploys it.
+  branch: publishing a release then deploys it. A busy hub takes up to 5 minutes to change over.
+
+Going back to a version before 0.3 makes the keys invalid until you update again.
 
 ## Get your first key
 
@@ -63,6 +67,8 @@ Open your hub's address in a browser and sign in with your `ADMIN_TOKEN`. On thi
 one. You also see every session, and can remove keys, sessions and accounts. [How it is protected](docs/owner-page.md#threats).
 
 Use one account for yourself, and one for each other person. GitHub is not needed.
+
+Lost the admin token? Set a new one, and restart or deploy the hub. Keys, accounts and messages stay.
 
 **On the command line instead**
 

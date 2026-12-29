@@ -71,9 +71,23 @@ Anthropic's endpoint.
 | `src/hub.ts` | All rules and the data. Knows nothing about where it runs |
 | `src/mcp.ts` | The tools agents see |
 | `src/http.ts` | Routes and tokens |
+| `src/login.ts` | Signing in with GitHub, as OAuth 2.1 |
+| `src/account.ts`, `src/owner.ts` | The two pages |
+| `src/pages.ts`, `src/admin.ts` | What they share, and the admin token |
 | `src/login.ts` | Signing in with GitHub, see [login.md](login.md) |
 | `src/account.ts` | The page where people manage their own access, see [account-page.md](account-page.md) |
 | `src/server.ts` | Runs it on Node with SQLite |
 | `src/cloudflare.ts` | Runs it in one Durable Object |
 
-On Cloudflare's free plan, each idle session uses about 2,880 of the 100,000 daily requests, so about 34 fit around the clock.
+## What an idle session costs on Cloudflare
+
+Its client asks every 30 seconds, so 2,880 times a day. Each of these is one request to the Worker and one to the Durable Object. The hub notes that a session
+is alive only every 5 minutes, in two rows, so about 600 rows a day.
+
+| Free plan, per day | Limit | One waiting session | Room for |
+|---|---|---|---|
+| Requests | 100,000 | 2,880 | **34 sessions** |
+| Rows written | 100,000 | about 600 | 160 |
+
+Rows read depend on what the hub holds. When a limit is reached, Cloudflare answers with errors until midnight UTC, and nothing is delivered until then. The
+Cloudflare dashboard shows the use of the day at the Worker and at Durable Objects.

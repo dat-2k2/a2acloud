@@ -8,7 +8,7 @@ import { pipeline } from "node:stream/promises";
 import type { ReadableStream as WebStream } from "node:stream/web";
 import { handle } from "./http.ts";
 import { loginProblem } from "./login.ts";
-import { weakAdminToken } from "./owner.ts";
+import { weakAdminToken } from "./admin.ts";
 import { type Config, type Host, HubCore, type SqlValue } from "./hub.ts";
 
 const env = process.env as Config & { PORT?: string; HOST?: string; DATA_DIR?: string };
@@ -30,8 +30,8 @@ if (loginProblem(env)) {
 const dir = env.DATA_DIR ?? "data";
 mkdirSync(dir, { recursive: true });
 const db = new DatabaseSync(join(dir, "hub.db"));
-// FULL: a message the hub has accepted survives a power cut.
-db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;");
+// FULL: a message the hub has accepted survives a power cut. secure_delete: what is deleted is overwritten in the file.
+db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON; PRAGMA busy_timeout = 5000;");
 
 const statements = new Map<string, ReturnType<typeof db.prepare>>();
 const sql: Host["sql"] = {

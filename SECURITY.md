@@ -59,4 +59,14 @@ On a server, the data is one SQLite database. Stop the hub while you copy it:
 docker compose stop hub && docker compose cp hub:/data ./backup && docker compose start hub
 ```
 
-A backup contains every message.
+To go back to that copy, replacing everything since:
+
+```bash
+docker compose stop hub
+docker compose run --rm -u root -v ./backup:/backup hub sh -c 'rm -f /data/hub.db* && cp /backup/hub.db* /data/ && chown node:node /data/hub.db*'
+docker compose start hub
+```
+
+- A backup contains every message, also those that are deleted later. Keep it like the hub itself.
+- **Going back brings back keys and people that you removed since.** Look at the owner's page afterwards.
+- On Cloudflare, the hub offers no backup.

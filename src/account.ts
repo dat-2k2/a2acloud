@@ -1,8 +1,8 @@
 // The page where someone manages their own access. No JavaScript: a GET shows, a POST changes. The reasons are in docs/account-page.md.
-import { hmac, randomHex } from "./crypto.ts";
+import { hmac } from "./crypto.ts";
 import type { Browser, HubCore } from "./hub.ts";
 import { type Settings, toGithub } from "./login.ts";
-import { ago, button, checkFormSecret, cookies, day, DAY, esc, exact, form, front, hidden, page, REACHABLE, redirect, Refusal, refused, table, time } from "./pages.ts";
+import { ago, answers, button, checkFormSecret, cookies, esc, exact, form, front, hidden, KEY_HEAD, keyCells, newKeyFields, page, readNewKey, redirect, Refusal, refused, table, time, worksUntil } from "./pages.ts";
 
 export async function handleAccount(req: Request, url: URL, hub: HubCore, s: Settings): Promise<Response | undefined> {
   if (url.pathname !== "/account" || (req.method !== "GET" && req.method !== "POST")) return;
@@ -33,17 +33,14 @@ function show(hub: HubCore, me: Browser, secret: string) {
   const sessions = hub.listSessions(me.account);
   return page(200, "Your account", `
     <p>You are <b>${esc(me.account)}</b> on this hub, signed in as <b>${esc(me.github_login)}</b> on GitHub.</p>
+    <p class="soft">Whoever runs this hub can read the messages on it.</p>
     <h2>API keys</h2>
     <p class="soft">For scripts and apps that can't sign in. Whoever has a key can read and send your messages.</p>
-    ${keys.length ? table(["Name", "Created", "Last used", "Ends"], keys.map((k) => [
-      `<bdi>${esc(k.name)}</bdi>`, k.created_at === null ? "unknown" : time(k.created_at, day(k.created_at)), ago(k.last_used_at),
-      k.expires_at === null ? "never" : k.expires_at <= Date.now() ? `<span class="bad">ended ${day(k.expires_at)}</span>` : time(k.expires_at, day(k.expires_at)),
+    ${keys.length ? table(KEY_HEAD, keys.map((k) => [
+      ...keyCells(k),
       button("/account", secret, "revoke-key", "Revoke", { id: k.id }, "", k.name),
     ])) : "<p>You have no keys.</p>"}
-    <form method="post" action="/account">${hidden({ secret, form: randomHex(16) })}
-      <label>Name of the new key <input name="name" required maxlength="60" autocomplete="off"></label>
-      <label>Ends <select name="days"><option value="30">in 30 days</option><option value="90" selected>in 90 days</option><option value="365">in a year</option><option value="">never</option></select></label>
-      <button name="action" value="create-key">Create key</button></form>
+    <form method="post" action="/account">${hidden({ secret })}${newKeyFields()}</form>
     <h2>Connected apps</h2>
     <p class="soft">Each time you connect an app, on any device, it is listed here.</p>
     ${apps.length ? table(["App", "Connected", "Last used"], apps.map((a) => [
@@ -52,8 +49,8 @@ function show(hub: HubCore, me: Browser, secret: string) {
     ])) : "<p>No app is connected.</p>"}
     <h2>Sessions</h2>
     <p class="soft">The addresses that others can write to. Names and descriptions come from the sessions themselves.</p>
-    ${sessions.length ? table(["Address", "Description", "Client", "Last seen", "Reachable"], sessions.map((a) => [
-      esc(a.address), `<bdi>${esc(a.description)}</bdi>`, `<bdi>${esc(a.client ?? "unknown")}</bdi>`, ago(Date.parse(a.last_seen)), REACHABLE[a.reachable],
+    ${sessions.length ? table(["Address", "Description", "Last seen", "When you write to it"], sessions.map((a) => [
+      esc(a.address), `<bdi>${esc(a.description)}</bdi>${a.client ? `<br><bdi class="soft">${esc(a.client)}</bdi>` : ""}`, ago(Date.parse(a.last_seen)), answers(a),
       button("/account", secret, "remove-session", "Remove", { id: a.address }, "", a.address),
     ])) : "<p>You have no sessions.</p>"}
     <h2>Account</h2>
@@ -75,15 +72,11 @@ async function change(req: Request, hub: HubCore, me: Browser, secret: string, p
   const gone = () => { throw new Refusal("That doesn't exist any more. Go back and reload the page.", 404); };
 
   if (action === "create-key") {
-    const name = (p.get("name") ?? "").trim();
-    const days = p.get("days") ? Number(p.get("days")) : null;
-    if (!name || name.length > 60 || /\p{C}/u.test(name)) throw new Refusal("Give the key a name of up to 60 characters, without invisible ones.");
-    const once = p.get("form") ?? "";
-    if (!/^[0-9a-f]{32}$/.test(once) || (days !== null && !(Number.isInteger(days) && days >= 1 && days <= 3650))) throw new Refusal("Something is wrong with this form. Go back and reload the page.");
-    const r = await hub.createKey(me, { form: once, name, days });
+    const asked = readNewKey(p);
+    const r = await hub.createKey(me, asked);
     if (!r.ok) throw new Refusal(r.error, 409);
-    return page(200, "Your new key", `<p>Copy the key <b>${esc(name)}</b> now. It isn't shown again.</p><code class="key">${r.token}</code>
-      <p class="soft">Keep it like a password.${days === null ? " It works until you revoke it." : ` It works until ${day(Date.now() + days * DAY)}.`}</p>${BACK}`, [], true);
+    return page(200, "Your new key", `<p>Copy the key <b>${esc(asked.name)}</b> now. It isn't shown again.</p><code class="key">${r.token}</code>
+      <p class="soft">Keep it like a password. ${worksUntil(asked.days)}</p>${BACK}`, [], true);
   }
   if (action === "revoke-key") {
     const key = hub.listKeys(me.account).find((k) => k.id === id) ?? gone();

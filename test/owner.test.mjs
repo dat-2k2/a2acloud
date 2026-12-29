@@ -158,6 +158,25 @@ test("with GitHub: one page for both, and people are let in by username after a 
   assert.match((await f.go("/account")).html, /Sign in with GitHub/);
 });
 
+test("the list says what to do when a session doesn't answer", async () => {
+  const o = await owner();
+  const { key } = await create(o, "asked");
+  const [old, now] = [await plain.session(key), await plain.modern(key)];
+  await old.call("register", { name: "plain", description: "x" });
+  const { address } = await now.call("register", { name: "waker", description: "x" });
+  const row = async (name) => (await o.go("/owner")).html.split("<tr").find((r) => r.includes(`asked/${name}-`));
+  assert.match(await row("plain"), /can't be woken. Tell it: check your inbox.*one-way/);
+  assert.match(await row("waker"), /isn't waiting. Tell it: wait for messages.*bidirectional/);
+  await now.call("wait_for_message", { as: address });
+  assert.match(await row("waker"), /within 30 seconds.*bidirectional/);
+  await Promise.all([old.close(), now.close()]);
+});
+
+test("a mistyped address leads back, for a browser only", async () => {
+  const at = async (accept) => { const r = await fetch(plain.url + "/acount", { headers: { accept } }); return [r.status, (await r.text()).includes('href="/"')]; };
+  assert.deepEqual([await at("text/html"), await at("application/json")], [[404, true], [401, false]]);
+});
+
 const onNode = (process.env.RUNTIME ?? "node") === "node";
 
 /** A request as a proxy, or a visitor, would send it. */

@@ -1,5 +1,6 @@
 // What the account page, the owner's page and the sign-in pages have in common. No JavaScript, and everything is escaped.
 import { randomHex, sha256 } from "./crypto.ts";
+import type { ApiKey } from "./hub.ts";
 
 /** Where browsers reach the hub. */
 export type Origin = { origin: string };
@@ -75,7 +76,7 @@ button{cursor:pointer;white-space:nowrap}button.main{background:CanvasText;color
 :focus-visible{outline:3px solid Highlight;outline-offset:2px}label{display:inline-block;margin:0 1rem .5rem 0}label input:not([type=checkbox]),label select{display:block;max-width:100%;box-sizing:border-box}
 .row{display:flex;flex-wrap:wrap;gap:.75rem;margin:1rem 0}.row.end{justify-content:flex-end;margin:0}
 .key{display:block;font:1rem/1.5 ui-monospace,monospace;padding:.75rem;border:1px solid var(--line);user-select:all}
-@media(max-width:40rem){thead{position:absolute;clip-path:inset(50%)}tr{display:block;padding:.5rem 0;border-bottom:1px solid var(--line)}
+@media(max-width:40rem){thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}tr{display:block;padding:.5rem 0;border-bottom:1px solid var(--line)}
 td{display:block;border:0;padding:.1rem 0}td:last-child{text-align:left;padding-top:.4rem}td[data-l]::before{content:attr(data-l) ": ";color:var(--soft)}button{min-height:2.75rem}.row.end{justify-content:flex-start}}`;
 let styleHash: string | undefined;
 
@@ -91,7 +92,8 @@ export async function page(status: number, title: string, body: string, cookies:
 
 /** An IPv4 address, or the network of an IPv6 one: a single person has many of those. */
 function network(address: string): string {
-  const a = address.replace(/^::ffff:(?=\d+\.)/i, "");
+  // Some proxies add the port.
+  const a = address.replace(/^\[(.*)\](:\d+)?$/, "$1").replace(/^::ffff:(?=\d+\.)/i, "").replace(/^(\d+\.\d+\.\d+\.\d+):\d+$/, "$1");
   if (!a.includes(":")) return a;
   const [head, tail = ""] = a.split("::");
   const [h, t] = [head, tail].map((x) => x.split(":").filter(Boolean));
@@ -124,7 +126,7 @@ export function front(req: Request, s: Origin, github: boolean, status = 200): P
     <form method="post" action="/owner">${field}<input type="text" name="username" value="owner" autocomplete="username" hidden>
       <label>Admin token <input type="password" name="token" required autocomplete="current-password"></label>
       <button${github ? "" : ' class="main"'} name="action" value="sign-in">Sign in as owner</button></form>
-    <p class="soft">It is the ADMIN_TOKEN you gave the hub when you set it up.</p>`, [cookie], !github);
+    <p class="soft">It is the ADMIN_TOKEN you gave the hub when you set it up. Lost it? Set a new one and restart or deploy the hub. Keys, accounts and messages stay.</p>`, [cookie], !github);
 }
 
 // ---- lists ------------------------------------------------------------------
@@ -145,4 +147,33 @@ export const button = (to: string, secret: string, action: string, label: string
   <button name="action" value="${action}"${kind && ` class="${kind}"`}${about && ` aria-label="${label} ${esc(about)}"`}>${label}</button></form>`;
 export const hidden = (fields: Record<string, string>) => Object.entries(fields).map(([k, v]) => `<input type="hidden" name="${k}" value="${esc(v)}">`).join("");
 
-export const REACHABLE = { now: "now", soon: "within 30 s", starts_new_session: "starts a new session", when_it_checks: "when it checks" };
+/** What happens when somebody writes to this session, and what to do if it doesn't answer. */
+export function answers(a: { reachable: string; direction?: string }): string {
+  const what = a.reachable === "now" || a.reachable === "soon" ? "It reads it within 30 seconds"
+    : a.reachable === "starts_new_session" ? "A new session starts and reads it"
+    : a.direction === "bidirectional" ? "It isn't waiting. Tell it: wait for messages" : "It can't be woken. Tell it: check your inbox";
+  return `${a.direction || a.reachable !== "when_it_checks" ? what : "It isn't waiting. Tell it: check your inbox"}${
+    a.direction ? `<br><span class="soft">${a.direction === "one_way" ? "one-way" : "bidirectional"}</span>` : ""}`;
+}
+
+// ---- API keys, the same on both pages ---------------------------------------
+
+export const KEY_HEAD = ["Name", "Created", "Last used", "Ends"];
+export const keyCells = (k: ApiKey) => [
+  `<bdi>${esc(k.name)}</bdi>`, k.created_at === null ? "unknown" : time(k.created_at, day(k.created_at)), ago(k.last_used_at),
+  k.expires_at === null ? "never" : k.expires_at <= Date.now() ? `<span class="bad">ended ${day(k.expires_at)}</span>` : time(k.expires_at, day(k.expires_at)),
+];
+export const newKeyFields = () => `${hidden({ form: randomHex(16) })}
+  <label>Name of the new key <input name="name" required maxlength="60" autocomplete="off"></label>
+  <label>Ends <select name="days"><option value="30">in 30 days</option><option value="90" selected>in 90 days</option><option value="365">in a year</option><option value="">never</option></select></label>
+  <button name="action" value="create-key">Create key</button>`;
+/** "form" makes sure that sending the same form twice doesn't create two keys. */
+export function readNewKey(p: URLSearchParams): { form: string; name: string; days: number | null } {
+  const name = (p.get("name") ?? "").trim();
+  const days = p.get("days") ? Number(p.get("days")) : null;
+  const form = p.get("form") ?? "";
+  if (!name || name.length > 60 || /\p{C}/u.test(name)) throw new Refusal("Give the key a name of up to 60 characters, without invisible ones.");
+  if (!/^[0-9a-f]{32}$/.test(form) || (days !== null && !(Number.isInteger(days) && days >= 1 && days <= 3650))) throw new Refusal("Something is wrong with this form. Go back and reload the page.");
+  return { form, name, days };
+}
+export const worksUntil = (days: number | null) => (days === null ? "It works until it is revoked." : `It works until ${day(Date.now() + days * DAY)}.`);

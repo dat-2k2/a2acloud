@@ -1,17 +1,15 @@
 // The page of the hub's owner, opened with the admin token. A GET shows, a POST changes. The reasons are in docs/owner-page.md.
 import { z } from "zod";
-import { hmac, randomHex, sha256 } from "./crypto.ts";
+import { isAdminToken, weakAdminToken } from "./admin.ts";
+import { hmac } from "./crypto.ts";
 import type { Config, HubCore } from "./hub.ts";
 import type { Settings } from "./login.ts";
-import { ago, button, checkFormSecret, cookies, day, DAY, esc, exact, form, front, hidden, limited, limiter, localhost, page, REACHABLE, redirect, Refusal, refused, table, time } from "./pages.ts";
+import { ago, answers, button, checkFormSecret, cookies, esc, exact, form, front, hidden, KEY_HEAD, keyCells, limited, limiter, localhost, newKeyFields, page, readNewKey, redirect, Refusal, refused, table, time, worksUntil } from "./pages.ts";
 
 const ACCOUNT = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const HOURS = 8;
 const WRONG = 10; // attempts for each network in 10 minutes
 const wrong = limiter();
-
-/** The admin token can create accounts, so a guessable one opens the hub to anybody. */
-export const weakAdminToken = (token: string | undefined) => (token?.trim().length ?? 0) < 32 || new Set(token).size < 10;
 
 export async function handleOwner(req: Request, url: URL, hub: HubCore, c: Config, login: Settings | null, from: string): Promise<Response | undefined> {
   if (!(url.pathname === "/" && req.method === "GET") && !(url.pathname === "/owner" && (req.method === "GET" || req.method === "POST"))) return;
@@ -62,11 +60,11 @@ function needsHttps(req: Request, url: URL, c: Config): Promise<Response> | null
 }
 
 
-/** Is this the admin token? Comparing hashes keeps the time independent of the secret. */
+/** Is this the admin token? */
 async function prove(token: string | null, c: Config, from: string) {
   // Counted first, so that many at the same time don't get past the limit.
   if (wrong.add(from) > WRONG) throw new Refusal("Too many wrong attempts. Try again in 10 minutes.", 429);
-  if ((await sha256(token?.trim() ?? "")) === (await sha256(c.ADMIN_TOKEN!.trim()))) return wrong.undo(from);
+  if (await isAdminToken(token ?? "", c)) return wrong.undo(from);
   throw new Refusal("That isn't the admin token. Go back and try again.", 403);
 }
 
@@ -99,22 +97,18 @@ function show(hub: HubCore, origin: string, login: Settings | null, secret: stri
     <p>The hub's address for Claude:</p><code class="key">${esc(origin)}/mcp</code>${unreachable(origin)}
     <h2>API keys</h2>
     <p class="soft">Whoever has a key can read and send the messages of its account.</p>
-    ${keys.length ? table(["Account", "Name", "Created", "Last used", "Ends"], keys.map((k) => [
-      esc(k.account), `<bdi>${esc(k.name)}</bdi>`, k.created_at === null ? "unknown" : time(k.created_at, day(k.created_at)), ago(k.last_used_at),
-      k.expires_at === null ? "never" : k.expires_at <= Date.now() ? `<span class="bad">ended ${day(k.expires_at)}</span>` : time(k.expires_at, day(k.expires_at)),
+    ${keys.length ? table(["Account", ...KEY_HEAD], keys.map((k) => [
+      esc(k.account), ...keyCells(k),
       act("revoke-key", "Revoke", { account: k.account, id: k.id }, "", `${k.name} of ${k.account}`),
     ])) : "<p>There are no keys yet.</p>"}
-    ${post(secret, `${hidden({ form: randomHex(16) })}${accountField("accounts", accounts.length === 0 ? "me" : accounts.length === 1 ? accounts[0].name : "")}
-      <label>Name of the new key <input name="name" required maxlength="60" autocomplete="off"></label>
-      <label>Ends <select name="days"><option value="30">in 30 days</option><option value="90" selected>in 90 days</option><option value="365">in a year</option><option value="">never</option></select></label>
-      <button name="action" value="create-key">Create key</button>
+    ${post(secret, `${accountField("accounts", accounts.length === 0 ? "me" : accounts.length === 1 ? accounts[0].name : "")}
+      ${newKeyFields()}
       <datalist id="accounts">${accounts.map((a) => `<option value="${esc(a.name)}">`).join("")}</datalist>`)}
     <p class="soft">A new account name creates the account. Use one for yourself, and one for each other person.</p>
     ${accounts.length === 0 ? "" : `<h2>Sessions</h2>
     <p class="soft">Everyone on this hub can write to these. Names and descriptions come from the sessions themselves.</p>
-    ${sessions.length ? table(["Address", "Description", "Last seen", "Reachable", "Direction"], sessions.map((a) => [
-      esc(a.address), `<bdi>${esc(a.description)}</bdi>${a.client ? `<br><bdi class="soft">${esc(a.client)}</bdi>` : ""}`, ago(Date.parse(a.last_seen)), REACHABLE[a.reachable],
-      a.direction === "one_way" ? "one-way" : a.direction ?? "unknown",
+    ${sessions.length ? table(["Address", "Description", "Last seen", "When you write to it"], sessions.map((a) => [
+      esc(a.address), `<bdi>${esc(a.description)}</bdi>${a.client ? `<br><bdi class="soft">${esc(a.client)}</bdi>` : ""}`, ago(Date.parse(a.last_seen)), answers(a),
       act("remove-session", "Remove", { account: a.account, id: a.address }, "", a.address),
     ])) : "<p>No session has registered yet.</p>"}`}
     ${apps.length ? `<h2>Connected apps</h2>
@@ -154,15 +148,11 @@ async function change(hub: HubCore, me: { hash: string; admin: string }, secret:
   const known = () => hub.listAccounts().find((a) => a.name === account) ?? gone();
 
   if (action === "create-key") {
-    const name = (p.get("name") ?? "").trim();
-    const days = p.get("days") ? Number(p.get("days")) : null;
-    if (!name || name.length > 60 || /\p{C}/u.test(name)) throw new Refusal("Give the key a name of up to 60 characters, without invisible ones.");
-    const once = p.get("form") ?? "";
-    if (!/^[0-9a-f]{32}$/.test(once) || (days !== null && !(Number.isInteger(days) && days >= 1 && days <= 3650))) throw new Refusal("Something is wrong with this form. Go back and reload the page.");
-    const r = await hub.createKeyAsOwner(me, { form: once, account, name, days });
+    const asked = readNewKey(p);
+    const r = await hub.createKeyAsOwner(me, { ...asked, account });
     if (!r.ok) throw new Refusal(r.error, 409);
-    return page(200, "The new key", `<p>Copy the key <b>${esc(name)}</b> of <b>${esc(account)}</b> now. It isn't shown again.</p><code class="key">${r.token}</code>
-      <p class="soft">Keep it like a password.${days === null ? " It works until it is revoked." : ` It works until ${day(Date.now() + days * DAY)}.`}</p>${steps(origin, r.token)}${BACK}`, [], true);
+    return page(200, "The new key", `<p>Copy the key <b>${esc(asked.name)}</b> of <b>${esc(account)}</b> now. It isn't shown again.</p><code class="key">${r.token}</code>
+      <p class="soft">Keep it like a password. ${worksUntil(asked.days)}</p>${steps(origin, r.token)}${BACK}`, [], true);
   }
   if (action === "revoke-key") {
     const key = hub.listKeys(account).find((k) => k.id === id) ?? gone();

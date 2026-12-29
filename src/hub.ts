@@ -111,6 +111,9 @@ export class HubCore {
   private cooldownMs: number; // 2 min = at most 30 fires/hour, the documented per-routine limit
   private retentionMs: number; // messages are deleted this long after they were sent
   private sessionTtlMs: number; // unused sessions and waits are dropped after this
+  private polls = new Map<string, number>(); // wait -> when its client last asked
+  private startedAt = Date.now();
+  private noteMs: number; // how old a noted time may get
   private streams = new Set<{ access: Access; end: () => void }>();
   private waiters = new Map<string, Set<() => void>>();
   private accessTtlMs: number;
@@ -127,6 +130,7 @@ export class HubCore {
     this.cooldownMs = Number(config.WAKE_COOLDOWN_MS ?? 2 * 60_000);
     this.retentionMs = Number(config.RETENTION_MS ?? 30 * 24 * 3_600_000);
     this.sessionTtlMs = Number(config.SESSION_TTL_MS ?? 7 * 24 * 3_600_000); // Claude also stops polling a task after 7 days
+    this.noteMs = Math.min(5 * 60_000, this.sessionTtlMs / 10);
     this.accessTtlMs = Number(config.ACCESS_TTL_MS ?? 3_600_000);
     this.codeTtlMs = Number(config.CODE_TTL_MS ?? 5 * 60_000);
     this.signInTtlMs = Number(config.SIGN_IN_TTL_MS ?? 30 * 24 * 3_600_000);
@@ -166,6 +170,7 @@ export class HubCore {
         leased_until INTEGER NOT NULL DEFAULT 0, acked_at INTEGER);
       CREATE INDEX IF NOT EXISTS inbox ON messages (recipient, acked_at, id);
       CREATE INDEX IF NOT EXISTS by_thread ON messages (thread_id, id);
+      CREATE INDEX IF NOT EXISTS by_time ON messages (created_at);
     `);
     // Databases created by earlier versions lack these columns.
     for (const [table, columns] of Object.entries({ agents: ["client TEXT", "session_ref TEXT", "fire_key TEXT", "can_wake INTEGER"], sign_ins: ["client_name TEXT NOT NULL DEFAULT 'unknown'", "created_at INTEGER NOT NULL DEFAULT 0"], accounts: ["created_at INTEGER", "expires_at INTEGER", "last_used_at INTEGER", "github_id INTEGER", "github_login TEXT"] })) {
@@ -216,6 +221,11 @@ export class HubCore {
     this.sql.exec("INSERT OR IGNORE INTO accounts (name, token_hash, created_at) VALUES (?1, 'none:' || ?1, ?2)", name, Date.now());
   }
 
+  /** Throws when the database can't be read. */
+  check() {
+    this.count("SELECT count(*) n FROM (SELECT 1 FROM accounts LIMIT 1)");
+  }
+
   listAccounts() {
     const date = (t: number | null) => (t === null ? null : new Date(t).toISOString().slice(0, 10));
     return this.sql.exec<{ name: string; last_used_at: number | null; github_id: number | null; github_login: string | null; n: number }>(
@@ -239,6 +249,9 @@ export class HubCore {
       this.sql.exec(`DELETE FROM waits WHERE ${owned("address")}`, name);
       this.sql.exec("DELETE FROM agents WHERE account = ?", name);
       this.dropEmptyThreads();
+      // A finished wait holds a copy of the messages it delivered.
+      this.sql.exec(`DELETE FROM waits WHERE result IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(result, '$.messages')
+        WHERE json_extract(value, '$.thread_id') NOT IN (SELECT id FROM threads))`);
       this.dropSignIns(name);
       this.sql.exec("DELETE FROM browsers WHERE account = ?", name);
       this.sql.exec("DELETE FROM api_keys WHERE account = ?", name);
@@ -625,7 +638,11 @@ export class HubCore {
   }
   /** Clients poll at most 30 s apart, so a wait nobody polled for 90 s belongs to a session that is gone. */
   private hasOpenWait(address: string): boolean {
-    return this.count("SELECT count(*) n FROM waits WHERE address = ? AND status = 'working' AND polled_at > ?", address, Date.now() - 90_000) > 0;
+    const now = Date.now();
+    // Polls are kept in memory and only noted in the database now and then. After a restart that note has to do.
+    const noted = now < this.startedAt + 90_000 ? 90_000 + this.noteMs : 90_000;
+    return this.sql.exec<{ id: string; polled_at: number }>("SELECT id, polled_at FROM waits WHERE address = ? AND status = 'working'", address).toArray()
+      .some((w) => (this.polls.get(w.id) ?? 0) > now - 90_000 || w.polled_at > now - noted);
   }
   private wakeProblem(a: Agent) {
     const gaveUp = a.wake_attempts >= LIMITS.wakeAttempts && Date.now() >= a.last_wake + this.cooldownMs && this.freeAt(a.address) !== null;
@@ -637,7 +654,9 @@ export class HubCore {
   private own(account: string, as: string): Agent | null {
     const address = as.includes("/") ? as : `${account}/${as}`;
     if (!address.startsWith(account + "/")) return null;
-    this.sql.exec("UPDATE agents SET last_seen = ? WHERE address = ?", Date.now(), address);
+    // Idle sessions ask every 30 seconds, and every write counts on Cloudflare's free plan.
+    const now = Date.now();
+    this.sql.exec("UPDATE agents SET last_seen = ? WHERE address = ? AND last_seen <= ?", now, address, now - this.noteMs);
     return this.agent(address);
   }
   private agent(address: string): Agent | null {
@@ -754,7 +773,8 @@ export class HubCore {
     if (!w || w.status !== "working") return w;
     const now = Date.now();
     this.own(account, w.address); // the session is alive
-    this.sql.exec("UPDATE waits SET polled_at = ? WHERE id = ?", now, id);
+    this.polls.set(id, now);
+    if (w.polled_at <= now - this.noteMs) this.sql.exec("UPDATE waits SET polled_at = ? WHERE id = ?", now, id);
     const inbox = await this.take(w.address);
     if (inbox.messages.length)
       this.sql.exec("UPDATE waits SET status = 'completed', result = ?, updated_at = ? WHERE id = ?", JSON.stringify({ ok: true, ...inbox }), now, id);
@@ -885,6 +905,7 @@ export class HubCore {
     this.sql.exec("DELETE FROM agents WHERE fire_url IS NULL AND last_seen <= ?", unused);
     this.sql.exec("DELETE FROM waits WHERE created_at <= ?", unused);
     this.dropOldSignIns();
+    for (const [id, at] of this.polls) if (at <= Date.now() - 90_000) this.polls.delete(id);
     await Promise.all(this.wakeable().filter((a) => this.wakeAt(a) <= Date.now()).map((a) => this.wake(a)));
     await this.armAlarm();
   }

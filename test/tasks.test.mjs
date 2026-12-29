@@ -109,3 +109,28 @@ test("direction tells whether a message can bring a session back, and follows th
   assert.equal((await row(two.address)).direction, "bidirectional");
   await plain.close();
 });
+
+test("polls of an idle session cost no write, and it still counts as waiting, also after a restart", async () => {
+  const x = await address("frugal");
+  const { task } = await b.call("wait_for_message", { as: x });
+  const row = async () => (await a.call("list_agents")).find((e) => e.address === x);
+  const { last_seen } = await row();
+  for (let i = 0; i < 5; i++) { await sleep(20); await b.tasks.get(task.taskId); }
+  assert.deepEqual([(await row()).last_seen, (await row()).reachable], [last_seen, "soon"]);
+  await hub.restart();
+  assert.equal((await row()).reachable, "soon");
+});
+
+test("deleting an account also deletes the copies that finished waits hold", async () => {
+  const c = await hub.session(await hub.account("leaver"));
+  const { address: from } = await c.call("register", { name: "x", description: "x" });
+  const [x, y] = [await address("reader"), await address("other")];
+  const [gone, kept] = [(await b.call("wait_for_message", { as: x })).task, (await b.call("wait_for_message", { as: y })).task];
+  await c.call("send", { as: from, to: x, body: "please forget me" });
+  await a.call("send", { as: lead, to: y, body: "stays" });
+  for (const t of [gone, kept]) await b.tasks.waitFor(t.taskId, { pollIntervalMs: 100 });
+  await hub.http("/admin/accounts", hub.admin, "DELETE", { name: "leaver" });
+  await assert.rejects(b.tasks.get(gone.taskId));
+  assert.match(JSON.stringify(await b.tasks.get(kept.taskId)), /stays/);
+  await c.close();
+});

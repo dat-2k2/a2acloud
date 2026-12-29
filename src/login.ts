@@ -142,7 +142,7 @@ async function authorize(req: Request, p: URLSearchParams, s: Settings): Promise
     const fields = FIELDS.filter((k) => p.has(k)).map((k) => `<input type="hidden" name="${k}" value="${esc(p.get(k)!)}">`).join("");
     const to = new URL(ask.redirect_uri);
     return page(200, "Connect to this hub?", `
-      <p><b>${esc(ask.name)}</b> (${esc(new URL(ask.client_id).host)}) wants to use this hub in your name. It can read and send your messages.</p>
+      <p><b>${esc(ask.name)}</b> (${esc(new URL(ask.client_id).host)}) wants to use this hub in your name. It can read and send your messages. Whoever runs this hub can read them too.</p>
       <p>After you sign in, you are sent to <b>${esc(to.host)}</b>.${localhost(to) ? " That is a program on this computer, and the hub can't tell which one." : ""}</p>
       <p><b>Only continue if you started this yourself, just now.</b> If somebody sent you a link to this page, cancel.</p>
       <p>GitHub only tells the hub who you are.</p>

@@ -1,12 +1,12 @@
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { sha256 } from "./crypto.ts";
+import { isAdminToken } from "./admin.ts";
 import type { Config, HubCore } from "./hub.ts";
 import { handleAccount } from "./account.ts";
 import { challenge, handleLogin, loginSettings } from "./login.ts";
 import { buildServer, text } from "./mcp.ts";
-import { handleOwner, weakAdminToken } from "./owner.ts";
-import { limited } from "./pages.ts";
+import { handleOwner } from "./owner.ts";
+import { limited, page } from "./pages.ts";
 
 const Name = z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/);
 const Wake = z.object({ role: Name, description: text(300).optional(), url: z.url().nullable(), token: z.string().min(1).nullable() })
@@ -26,7 +26,10 @@ const json = (data: unknown, status = 200) => Response.json(data, { status });
 /** Answers every request, wherever the hub runs. "from" is the network address it came from. */
 export async function handle(req: Request, hub: HubCore, config: Config, from: string): Promise<Response> {
   const url = new URL(req.url);
-  if (url.pathname === "/health") return json({ ok: true });
+  if (url.pathname === "/health") {
+    hub.check();
+    return json({ ok: true });
+  }
   const login = loginSettings(config);
   const owner = await handleOwner(req, url, hub, config, login, from);
   if (owner) return owner;
@@ -34,13 +37,15 @@ export async function handle(req: Request, hub: HubCore, config: Config, from: s
     const answer = await handleLogin(req, url, hub, login, from) ?? await handleAccount(req, url, hub, login);
     if (answer) return answer;
   }
+  // Somebody who mistyped the address in a browser.
+  if (req.method === "GET" && url.pathname !== "/mcp" && !req.headers.has("authorization") && req.headers.get("accept")?.includes("text/html"))
+    return page(404, "There is nothing here", `<p><a href="/">Go to the hub's first page</a></p>`);
   const refuse = (error: string, invalid = true) =>
     Response.json({ error }, { status: 401, headers: login && url.pathname === "/mcp" ? { "www-authenticate": challenge(login, invalid) } : {} });
   const token = req.headers.get("authorization")?.match(/^Bearer (.+)$/i)?.[1];
   if (!token) return refuse("missing bearer token", false);
 
-  // Comparing hashes keeps the comparison time independent of the secret.
-  if (url.pathname.startsWith("/admin/") && (weakAdminToken(config.ADMIN_TOKEN) || (await sha256(token)) !== (await sha256(config.ADMIN_TOKEN!.trim())))) return json({ error: "forbidden" }, 403);
+  if (url.pathname.startsWith("/admin/") && !(await isAdminToken(token, config))) return json({ error: "forbidden" }, 403);
   if (url.pathname === "/admin/accounts") {
     if (req.method === "GET") return json(hub.listAccounts());
     const p = Account.safeParse(await readJson(req));

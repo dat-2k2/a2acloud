@@ -405,11 +405,11 @@ export class HubCore {
   // ---- the owner's page ---------------------------------------------------
 
   /** "admin" stands for the admin token that opened the session. With another token, the session is over. */
-  async startOwner(admin: string, hours: number): Promise<string> {
+  async startOwner(admin: string, ttlMs: number): Promise<string> {
     const { token, hash } = await newToken("a2w_");
     const now = Date.now();
     this.sql.exec("DELETE FROM owners WHERE expires_at <= ? OR admin <> ? OR hash IN (SELECT hash FROM owners ORDER BY created_at DESC LIMIT -1 OFFSET ?)", now, admin, LIMITS.browsersPerAccount - 1);
-    this.sql.exec("INSERT INTO owners VALUES (?, ?, ?, ?)", hash, admin, now, now + hours * 3_600_000);
+    this.sql.exec("INSERT INTO owners VALUES (?, ?, ?, ?)", hash, admin, now, now + ttlMs);
     return token;
   }
   /** The hash of the session, or null. */
@@ -619,7 +619,7 @@ export class HubCore {
   }
   /** Whether messages reach the session while it is idle. Every session can send. */
   private direction(a: Agent): "bidirectional" | "one_way" | undefined {
-    if (a.can_wake || a.fire_url) return "bidirectional";
+    if (a.can_wake || (a.fire_url && this.keyWorks(a.fire_key))) return "bidirectional";
     return a.can_wake === 0 ? "one_way" : undefined;
   }
 

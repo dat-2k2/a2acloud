@@ -1,6 +1,6 @@
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { isAdminToken } from "./admin.ts";
+import { checkAdminToken } from "./admin.ts";
 import type { Config, HubCore } from "./hub.ts";
 import { handleAccount } from "./account.ts";
 import { challenge, handleLogin, loginSettings } from "./login.ts";
@@ -45,7 +45,10 @@ export async function handle(req: Request, hub: HubCore, config: Config, from: s
   const token = req.headers.get("authorization")?.match(/^Bearer (.+)$/i)?.[1];
   if (!token) return refuse("missing bearer token", false);
 
-  if (url.pathname.startsWith("/admin/") && !(await isAdminToken(token, config))) return json({ error: "forbidden" }, 403);
+  if (url.pathname.startsWith("/admin/")) {
+    const answer = await checkAdminToken(token, config, from);
+    if (answer !== "right") return answer === "wait" ? json({ error: "too many wrong attempts, try again in 10 minutes" }, 429) : json({ error: "forbidden" }, 403);
+  }
   if (url.pathname === "/admin/accounts") {
     if (req.method === "GET") return json(hub.listAccounts());
     const p = Account.safeParse(await readJson(req));

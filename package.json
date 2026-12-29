@@ -14,8 +14,8 @@
     "dev:cloudflare": "wrangler dev --port 8787",
     "deploy:cloudflare": "wrangler deploy",
     "typecheck": "wrangler types && tsc --noEmit",
-    "test": "node --test test/*.test.mjs",
-    "test:cloudflare": "RUNTIME=cloudflare node --test test/*.test.mjs",
+    "test": "node --test --test-timeout=90000 test/*.test.mjs",
+    "test:cloudflare": "RUNTIME=cloudflare node --test --test-timeout=90000 test/*.test.mjs",
     "demo": "node test/demo.mjs"
   },
   "dependencies": {

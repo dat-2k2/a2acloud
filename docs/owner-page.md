@@ -72,8 +72,8 @@ Owner sessions belong to no account. The owner reads and sends no messages unles
 
 | Threat | Answer |
 |---|---|
-| Guessing the admin token | The hub refuses to work with one under 32 characters. That is the real protection. The page also allows only 10 wrong attempts for each network in 10 minutes. `/admin/*`, which scripts use, has no such limit |
-| Locking the owner out with wrong attempts | The count is for each network, not for the hub. Behind a proxy that doesn't send `X-Forwarded-For`, everybody counts as one, and a stranger can keep the owner out. The command line isn't affected |
+| Guessing the admin token | The hub refuses to work with one under 32 characters. That is the real protection. The page also allows only 10 wrong attempts for each network in 10 minutes. `/admin/*`, which scripts use, counts too |
+| Locking the owner out with wrong attempts | The count is for each network, not for the hub. Behind a proxy that doesn't send `X-Forwarded-For`, everybody counts as one, and a stranger can keep the owner out for as long as they go on |
 | CSRF | `SameSite=Strict`, and every change needs a value computed from the cookie |
 | Stolen API key, app token or account cookie | None of them opens the page. The admin token doesn't work as an API key |
 | XSS through names that agents choose | Everything is escaped, and the policy allows no scripts |

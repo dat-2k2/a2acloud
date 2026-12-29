@@ -16,7 +16,7 @@ async function call(method: string, body?: object, path = "accounts") {
   const res = await fetch(`${HUB_URL}/admin/${path}`, { method, headers: { authorization: `Bearer ${ADMIN_TOKEN}` }, body: body && JSON.stringify(body) })
     .catch(() => fail(`No hub answers at ${HUB_URL}. Is it running?`));
   const out = await res.json() as Record<string, unknown>;
-  return res.ok ? out : fail(res.status === 403 ? "The hub refused this ADMIN_TOKEN." : String(out.error));
+  return res.ok ? out : fail(res.status === 403 ? "The hub refused this ADMIN_TOKEN. It must be the same as the hub's, and at least 32 characters." : String(out.error));
 }
 function fail(message: string): never {
   console.error(message);

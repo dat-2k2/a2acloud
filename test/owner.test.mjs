@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { request } from "node:http";
 import { after, before, test } from "node:test";
-import { browser, fakeGithub, sha, startHub } from "./harness.mjs";
+import { browser, fakeGithub, sha, sleep, startHub } from "./harness.mjs";
 
 let github, hub, plain;
 before(async () => {
@@ -156,6 +156,17 @@ test("with GitHub: one page for both, and people are let in by username after a 
 
   assert.equal((await o.act({ action: "disallow", account: "friend", sure: "yes" })).status, 303);
   assert.match((await f.go("/account")).html, /Sign in with GitHub/);
+});
+
+test("the owner is signed out after a while, and scripts can't guess the token either", async () => {
+  const h = await startHub({ port: 18807, vars: { BROWSER_TTL_MS: 1500 } });
+  const o = await owner(h);
+  assert.match((await o.go("/owner")).html, /Your hub/);
+  await sleep(1700);
+  assert.match((await o.go("/owner")).html, /Sign in as owner/);
+  for (let i = 0; i < 10; i++) assert.equal((await h.http("/admin/accounts", "wrong")).status, 403);
+  assert.equal((await h.http("/admin/accounts", h.admin)).status, 429);
+  await h.close();
 });
 
 test("the list says what to do when a session doesn't answer", async () => {

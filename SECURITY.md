@@ -24,7 +24,8 @@ threads it takes part in.
 - `replace` ends all keys of an account, also those that the person made on the account page, and signs their browsers out.
 - `list` shows the day each account was last used, and when the last of its keys ends. The account page shows this for every key. Remove what nobody uses.
 - They start with `a2a_`, so secret scanners can be set to find them.
-- The hub doesn't start with a missing or guessable admin token. Keep that token off the machines where agents run.
+- With a missing or guessable admin token, the hub doesn't start on a server. On Cloudflare it runs, but refuses the token and says so on its first page.
+  10 wrong attempts for each network in 10 minutes are allowed. Keep that token off the machines where agents run.
 - With the admin token you can also sign in to the owner's page, for 8 hours. No key, app or GitHub sign-in opens it. Changing the token ends every sign-in
   that was made with the old one. The threats to the page are in [docs/owner-page.md](docs/owner-page.md#threats).
 

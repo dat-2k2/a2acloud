@@ -1,15 +1,13 @@
 // The page of the hub's owner, opened with the admin token. A GET shows, a POST changes. The reasons are in docs/owner-page.md.
 import { z } from "zod";
-import { isAdminToken, weakAdminToken } from "./admin.ts";
+import { checkAdminToken, weakAdminToken } from "./admin.ts";
 import { hmac } from "./crypto.ts";
 import type { Config, HubCore } from "./hub.ts";
 import type { Settings } from "./login.ts";
-import { ago, answers, button, checkFormSecret, cookies, esc, exact, form, front, hidden, KEY_HEAD, keyCells, limited, limiter, localhost, newKeyFields, page, readNewKey, redirect, Refusal, refused, table, time, worksUntil } from "./pages.ts";
+import { ago, answers, button, checkFormSecret, cookies, esc, exact, form, front, hidden, KEY_HEAD, keyCells, limited, localhost, newKeyFields, page, readNewKey, redirect, Refusal, refused, table, time, worksUntil } from "./pages.ts";
 
 const ACCOUNT = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const HOURS = 8;
-const WRONG = 10; // attempts for each network in 10 minutes
-const wrong = limiter();
 
 export async function handleOwner(req: Request, url: URL, hub: HubCore, c: Config, login: Settings | null, from: string): Promise<Response | undefined> {
   if (!(url.pathname === "/" && req.method === "GET") && !(url.pathname === "/owner" && (req.method === "GET" || req.method === "POST"))) return;
@@ -30,7 +28,7 @@ export async function handleOwner(req: Request, url: URL, hub: HubCore, c: Confi
       if (p?.get("action") !== "sign-in") return front(req, s, login !== null, p ? 403 : 200);
       checkFormSecret(req, p, s);
       await prove(p.get("token"), c, from);
-      return redirect("/owner", [cookies(s).set("owner", await hub.startOwner(admin, HOURS), HOURS * 3600, "Strict")]);
+      return redirect("/owner", [cookies(s).set("owner", await hub.startOwner(admin, Number(c.BROWSER_TTL_MS ?? HOURS * 3_600_000)), HOURS * 3600, "Strict")]);
     }
     // Other sites can't read the cookie to compute this.
     const secret = await hmac(token, "owner form");
@@ -60,12 +58,10 @@ function needsHttps(req: Request, url: URL, c: Config): Promise<Response> | null
 }
 
 
-/** Is this the admin token? */
 async function prove(token: string | null, c: Config, from: string) {
-  // Counted first, so that many at the same time don't get past the limit.
-  if (wrong.add(from) > WRONG) throw new Refusal("Too many wrong attempts. Try again in 10 minutes.", 429);
-  if (await isAdminToken(token ?? "", c)) return wrong.undo(from);
-  throw new Refusal("That isn't the admin token. Go back and try again.", 403);
+  const answer = await checkAdminToken(token ?? "", c, from);
+  if (answer === "wait") throw new Refusal("Too many wrong attempts. Try again in 10 minutes.", 429);
+  if (answer === "wrong") throw new Refusal("That isn't the admin token. Go back and try again.", 403);
 }
 
 // ---- what it shows ----------------------------------------------------------

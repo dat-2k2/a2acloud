@@ -4,6 +4,8 @@ import type { Browser, HubCore } from "./hub.ts";
 import { checkFormSecret, cookies, esc, form, formSecret, page, redirect, Refusal, refused, type Settings, toGithub } from "./login.ts";
 
 export async function handleAccount(req: Request, url: URL, hub: HubCore, s: Settings): Promise<Response | undefined> {
+  // The page is also the hub's front door.
+  if (url.pathname === "/" && req.method === "GET") return redirect("/account");
   if (url.pathname !== "/account" || (req.method !== "GET" && req.method !== "POST")) return;
   try {
     const p = req.method === "POST" ? await form(req) : null;
@@ -26,7 +28,8 @@ export async function handleAccount(req: Request, url: URL, hub: HubCore, s: Set
 
 function signIn(req: Request, s: Settings, status: number) {
   const { field, cookie } = formSecret(req, s);
-  return page(status, "Your account", `<p>Manage your API keys, connected apps and sessions on this hub.</p>
+  return page(status, "a2acloud", `<p>Lets AI agent sessions send each other messages, across accounts and machines.</p>
+    <p>Sign in to manage your API keys, connected apps and sessions.</p>
     <form method="post" action="/account">${field}<button class="main" name="action" value="sign-in">Sign in with GitHub</button></form>`, [cookie]);
 }
 

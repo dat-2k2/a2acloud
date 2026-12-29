@@ -373,3 +373,10 @@ test("a session on the page ends by itself, and without GitHub settings there is
   assert.equal((await fetch(plain.url + "/account")).status, 401);
   await plain.close();
 });
+
+test("the hub's main address leads to the page", async () => {
+  const b = browser(hub);
+  assert.deepEqual([(await b.go("/")).status, (await b.go("/")).to], [303, "/account"]);
+  assert.match((await b.go("/account")).html, /<h1>a2acloud<\/h1>.*Sign in with GitHub/s);
+  assert.equal((await b.go("/nothing")).status, 401);
+});

@@ -346,7 +346,7 @@ let styleHash: string | undefined;
 /** "own" is for pages whose forms stay on the hub. The others must not say so: browsers apply it to every redirect after a form. */
 export async function page(status: number, title: string, body: string, cookies: string[] = [], own = false): Promise<Response> {
   styleHash ??= await sha256(STYLE);
-  return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title} · a2acloud</title>
+  return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title === "a2acloud" ? "" : `${title} · `}a2acloud</title>
 <style>${STYLE}</style><body${own ? ' class="wide"' : ""}><main><h1>${title}</h1>${body}</main>`, { status, headers: [
     ["content-type", "text/html; charset=utf-8"], ["x-frame-options", "DENY"], ["x-content-type-options", "nosniff"],
     ["content-security-policy", `default-src 'none'; style-src 'sha256-${styleHash}'; frame-ancestors 'none'; base-uri 'none'${own ? "; form-action 'self'" : ""}`],

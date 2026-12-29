@@ -336,7 +336,8 @@ table{width:100%;border-collapse:collapse;margin:.75rem 0}th,td{text-align:left;
 th{font-weight:600;font-size:.875rem}th:last-child,td:last-child{text-align:right;padding-right:0}td{vertical-align:middle}td form{margin:0}
 button,input,select{font:inherit;padding:.4rem .75rem;border:1px solid var(--line);border-radius:4px;background:Canvas;color:CanvasText}
 button{cursor:pointer;white-space:nowrap}button.main{background:CanvasText;color:Canvas;border-color:CanvasText}button.danger{color:var(--bad);border-color:var(--bad)}
-:focus-visible{outline:3px solid Highlight;outline-offset:2px}label{display:inline-block;margin:0 1rem .5rem 0}label input,label select{display:block;max-width:100%;box-sizing:border-box}
+:focus-visible{outline:3px solid Highlight;outline-offset:2px}label{display:inline-block;margin:0 1rem .5rem 0}label input:not([type=checkbox]),label select{display:block;max-width:100%;box-sizing:border-box}
+.row{display:flex;flex-wrap:wrap;gap:.75rem;margin:1rem 0}
 .key{display:block;font:1rem/1.5 ui-monospace,monospace;padding:.75rem;border:1px solid var(--line);user-select:all}
 @media(max-width:40rem){thead{position:absolute;clip-path:inset(50%)}tr{display:block;padding:.5rem 0;border-bottom:1px solid var(--line)}
 td{display:block;border:0;padding:.1rem 0}td:last-child{text-align:left;padding-top:.4rem}td[data-l]::before{content:attr(data-l) ": ";color:var(--soft)}button{min-height:2.75rem}}`;

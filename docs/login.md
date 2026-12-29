@@ -69,8 +69,7 @@ asks. Rejected: a list in an environment variable (needs
 a restart, two places to look), a GitHub organization or team (needs more permissions, and being in it isn't the admin's decision).
 
 **A token and a sign-in are separate.** An account can have both. `--days` and `replace` are about the token only, `disallow` about sign-ins only, and
-both commands say so when the other is left. `remove` ends everything. An account without a token has `none:<name>` where the token's hash would be,
-which no hash can equal.
+both commands say so when the other is left. Keys that a person made on the [account page](account-page.md) end with `disallow` too. `remove` ends everything. Tokens are in a table of their own.
 
 **Half of the settings is an error.** The Node server refuses to start; on Cloudflare the hub logs the problem and signing in stays off. Without the
 settings, tokens from earlier sign-ins are refused.

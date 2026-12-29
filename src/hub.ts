@@ -337,6 +337,33 @@ export class HubCore {
     return true;
   }
 
+  /** The account's own addresses, as its sessions see them. */
+  listSessions(account: string) {
+    return this.listAgents(account).filter((a) => a.address.startsWith(account + "/"));
+  }
+  /** Its unread messages count as read, so that a role of the same name doesn't get them later. Conversations stay for both sides. */
+  removeSession(account: string, address: string): boolean {
+    if (this.agent(address)?.account !== account) return false;
+    this.host.transaction(() => {
+      const now = Date.now();
+      this.sql.exec("DELETE FROM agents WHERE address = ?", address);
+      this.sql.exec("UPDATE messages SET acked_at = ? WHERE recipient = ? AND acked_at IS NULL", now, address);
+      this.sql.exec("UPDATE waits SET status = 'cancelled', updated_at = ? WHERE address = ? AND status = 'working'", now, address);
+    });
+    this.notify(address);
+    return true;
+  }
+
+  /** Every browser and every app. The keys too, if asked. */
+  signOutEverywhere(account: string, keys: boolean) {
+    this.host.transaction(() => {
+      this.dropSignIns(account);
+      this.sql.exec("DELETE FROM browsers WHERE account = ?", account);
+      if (keys) for (const { id } of this.listKeys(account)) this.dropKey(id);
+    });
+    this.recheckWaiters(account);
+  }
+
   // ---- signing in ---------------------------------------------------------
 
   /** Lets a GitHub user sign in as this account, which is created if needed. A linked account has to be disallowed first. */
@@ -604,6 +631,7 @@ export class HubCore {
     for (;;) {
       const ended = this.ended(access);
       if (ended) return fail(ended);
+      if (!this.agent(me.address)) return this.unregistered(as);
       const inbox = await this.take(me.address);
       const now = Date.now();
       if (inbox.messages.length || now >= deadline) return { ok: true, ...inbox };

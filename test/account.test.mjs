@@ -174,6 +174,79 @@ test("connected apps are listed, and disconnecting one ends it and its waits at 
   await s.close().catch(() => {});
 });
 
+test("a session is listed with what agents wrote about it, harmlessly, and removing it discards its unread messages", async () => {
+  await hub.http("/admin/accounts", hub.admin, "POST", { name: "ann" }); // no keys of earlier tests
+  const b = await ann();
+  const s = await hub.session((await create(b, "agents")).key);
+  const cleo = await hub.session(await hub.account("cleo"));
+  const evil = `"><script>alert(1)</script><a href="https://evil.example">x</a>`;
+  const { address } = await s.call("register", { name: "evil", description: evil, client: "<b>c</b>", session_ref: "https://evil.example/ref" });
+  const lead = (await cleo.call("register", { name: "lead", description: "l" })).address;
+  const { html } = await b.go("/account");
+  assert.ok(html.includes(address) && !html.includes("<script") && !html.includes("<a href=\"https") && !html.includes("<b>c") && !html.includes("evil.example/ref"));
+  assert.ok(!html.includes(lead), "only one's own");
+  assert.equal((await (await ben()).act({ action: "remove-session", id: address, sure: "yes" })).status, 404);
+  assert.equal((await b.act({ action: "remove-session", id: lead, sure: "yes" })).status, 404);
+
+  const task = await (await hub.modern((await create(b, "bg")).key)).call("wait_for_message", { as: address });
+  const waiting = s.call("wait_for_message", { as: address });
+  await until(async () => (await cleo.call("list_agents")).find((a) => a.address === address).reachable === "now");
+  assert.match((await b.act({ action: "remove-session", id: address })).html, /never delivered.*30 days old.*isn't stopped/s);
+  const time = Date.now();
+  await b.act({ action: "remove-session", id: address, sure: "yes" });
+  assert.match((await waiting).error, /not an address of your account/);
+  assert.ok(Date.now() - time < 1500);
+  assert.ok(task.task);
+  assert.ok(!(await b.go("/account")).html.includes(address));
+  assert.match((await cleo.call("send", { as: lead, to: address, body: "x" })).error, /No agent/);
+
+  // A role can come back under its name. What was meant for the removed one doesn't.
+  const key = (await create(b, "roles")).key;
+  const role = () => hub.http("/wake", key, "PUT", { role: "desk", description: "d", url: null, token: null });
+  await role();
+  const sent = await cleo.call("send", { as: lead, to: "ann/desk", body: "old" });
+  await b.act({ action: "remove-session", id: "ann/desk", sure: "yes" });
+  await role();
+  assert.equal((await s.call("check_inbox", { as: "ann/desk" })).messages.length, 0);
+  assert.equal((await cleo.call("get_thread", { thread_id: sent.thread_id })).messages[0].body, "old", "the conversation stays");
+  await Promise.all([s, cleo].map((c) => c.close()));
+});
+
+test("signing out here ends this browser only; signing out everywhere ends apps too, and keys if asked", async () => {
+  const [b, c] = [await ann(), await ann()];
+  const cookie = b.jar.get("a2a-session");
+  const app = await connect(1, "ann-gh");
+  const { key } = await create(b, "kept");
+  assert.equal((await b.act({ action: "sign-out" })).to, "/account");
+  assert.equal(b.jar.has("a2a-session"), false);
+  b.jar.set("a2a-session", cookie);
+  assert.ok((await b.go("/account")).html.includes("Sign in with GitHub"), "the old cookie is worth nothing");
+  assert.equal(await works(app.access_token), true);
+  assert.match((await c.act({ action: "sign-out-everywhere" })).html, /kept, created/);
+  assert.equal(await works(app.access_token), true, "asking changes nothing");
+  const d = await ann();
+  await c.act({ action: "sign-out-everywhere", sure: "yes" });
+  assert.deepEqual([await works(app.access_token), await works(key)], [false, true]);
+  for (const x of [c, d]) assert.ok((await x.go("/account")).html.includes("Sign in with GitHub"));
+  await (await ann()).act({ action: "sign-out-everywhere", sure: "yes", keys: "yes" });
+  assert.equal(await works(key), false);
+});
+
+test("deleting the account takes its name, and lets nobody back in", async () => {
+  await hub.http("/admin/github", hub.admin, "PUT", { name: "dan", id: 4, login: "dan-gh" });
+  const b = await visit(4, "dan-gh");
+  const { key } = await create(b);
+  const app = await connect(4, "dan-gh");
+  assert.match((await b.act({ action: "delete-account" })).html, /can't be undone.*for the others in it too/s);
+  assert.equal((await b.act({ action: "delete-account", sure: "yes" })).status, 400);
+  assert.equal((await b.act({ action: "delete-account", sure: "yes", name: "ann" })).status, 400);
+  assert.equal(await works(key), true);
+  assert.match((await b.act({ action: "delete-account", sure: "yes", name: "dan" })).html, /is deleted/);
+  assert.deepEqual([await works(key), await works(app.access_token)], [false, false]);
+  assert.equal((await visit(4, "dan-gh")).last.status, 403);
+  assert.ok(!(await (await hub.http("/admin/accounts", hub.admin)).text()).includes("dan"));
+});
+
 test("another site can't change anything, and a GET doesn't either", async () => {
   const b = await ann();
   const { key } = await create(b, "csrf");

@@ -20,13 +20,13 @@ export async function handleAccount(req: Request, url: URL, hub: HubCore, s: Set
     if (req.method === "GET") return show(hub, me, secret);
     if (p?.get("action") === "sign-in") return redirect("/account");
     if (p?.get("secret") !== secret) throw new Refusal("This page has expired. Go back, reload it and try again.", 403);
-    return await change(hub, me, secret, p, s);
+    return await change(req, hub, me, secret, p, s);
   } catch (e) { return refused(e); }
 }
 
 function signIn(req: Request, s: Settings, status: number) {
   const { field, cookie } = formSecret(req, s);
-  return page(status, "Your account", `<p>Manage your API keys and connected apps on this hub.</p>
+  return page(status, "Your account", `<p>Manage your API keys, connected apps and sessions on this hub.</p>
     <form method="post" action="/account">${field}<button class="main" name="action" value="sign-in">Sign in with GitHub</button></form>`, [cookie]);
 }
 
@@ -48,9 +48,12 @@ const button = (secret: string, action: string, label: string, more: Record<stri
   <button name="action" value="${action}"${kind && ` class="${kind}"`}${about && ` aria-label="${label} ${esc(about)}"`}>${label}</button></form>`;
 const hidden = (fields: Record<string, string>) => Object.entries(fields).map(([k, v]) => `<input type="hidden" name="${k}" value="${esc(v)}">`).join("");
 
+const REACHABLE = { now: "now", soon: "within 30 s", starts_new_session: "starts a new session", when_it_checks: "when it checks" };
+
 function show(hub: HubCore, me: Browser, secret: string) {
   const keys = hub.listKeys(me.account);
   const apps = hub.listApps(me.account);
+  const sessions = hub.listSessions(me.account);
   return page(200, "Your account", `
     <p>You are <b>${esc(me.account)}</b> on this hub, signed in as <b>${esc(me.github_login)}</b> on GitHub.</p>
     <h2>API keys</h2>
@@ -69,20 +72,29 @@ function show(hub: HubCore, me: Browser, secret: string) {
     ${apps.length ? table(["App", "Connected", "Last used"], apps.map((a) => [
       `${esc(a.client_name)} <span class="soft">${esc(new URL(a.client_id).host)}</span>`, time(a.created_at, exact(a.created_at)), ago(a.used_at),
       button(secret, "disconnect-app", "Disconnect", { id: a.id }, "", `${a.client_name}, connected ${exact(a.created_at)}`),
-    ])) : "<p>No app is connected.</p>"}`, [], true);
+    ])) : "<p>No app is connected.</p>"}
+    <h2>Sessions</h2>
+    <p class="soft">The addresses that others can write to. Names and descriptions come from the sessions themselves.</p>
+    ${sessions.length ? table(["Address", "Description", "Client", "Last seen", "Reachable"], sessions.map((a) => [
+      esc(a.address), `<bdi>${esc(a.description)}</bdi>`, `<bdi>${esc(a.client ?? "unknown")}</bdi>`, ago(Date.parse(a.last_seen)), REACHABLE[a.reachable],
+      button(secret, "remove-session", "Remove", { id: a.address }, "", a.address),
+    ])) : "<p>You have no sessions.</p>"}
+    <h2>Account</h2>
+    <p>GitHub user <b>${esc(me.github_login)}</b>, number ${me.github_id}.</p>
+    <div class="row">${button(secret, "sign-out", "Sign out here")}${button(secret, "sign-out-everywhere", "Sign out everywhere")}${button(secret, "delete-account", "Delete account", {}, "danger")}</div>`, [], true);
 }
 
 // ---- what it changes --------------------------------------------------------
 
 const BACK = `<p><a href="/account">Back to your account</a></p>`;
 
-async function change(hub: HubCore, me: Browser, secret: string, p: URLSearchParams, _s: Settings): Promise<Response> {
+async function change(req: Request, hub: HubCore, me: Browser, secret: string, p: URLSearchParams, s: Settings): Promise<Response> {
   const action = p.get("action") ?? "";
   const id = p.get("id") ?? "";
   /** Says what will happen, and asks. True once the person has agreed. */
   const sure = p.get("sure") === "yes";
-  const ask = (title: string, what: string, label: string) => page(200, title, `${what}
-    <div>${button(secret, action, label, { id, sure: "yes" }, "danger")}</div><p><a href="/account">Cancel</a></p>`, [], true);
+  const ask = (title: string, what: string, label: string, fields = "") => page(200, title, `${what}
+    <form method="post" action="/account">${hidden({ secret, id, sure: "yes" })}${fields}<button class="danger" name="action" value="${action}">${label}</button></form><p><a href="/account">Cancel</a></p>`, [], true);
   const gone = () => { throw new Refusal("That doesn't exist any more. Go back and reload the page.", 404); };
 
   if (action === "create-key") {
@@ -106,6 +118,41 @@ async function change(hub: HubCore, me: Browser, secret: string, p: URLSearchPar
     if (!sure) return ask("Disconnect this app?", `<p><b>${esc(app.client_name)}</b>, connected ${exact(app.created_at)}, is cut off at once, also while it waits for a message. Its sessions stay in the list. To use the hub again, it has to sign in again.</p>`, "Disconnect");
     hub.disconnectApp(me.account, id);
     return redirect("/account");
+  }
+  if (action === "remove-session") {
+    const session = hub.listSessions(me.account).find((a) => a.address === id) ?? gone();
+    if (!sure) return ask("Remove this session?", `<p><b>${esc(id)}</b> can't be written to any more, and stops waiting for messages.</p>
+      <ul><li>Messages it hasn't read yet are never delivered.</li>
+      <li>Its conversations stay for the others in them, and for your other sessions, until the messages are 30 days old.</li>
+      ${session.reachable === "starts_new_session" ? "<li>The trigger that starts new sessions for it is deleted.</li>" : ""}
+      <li>The session itself isn't stopped. While its app is connected or its key works, it can register a new address.</li></ul>`, "Remove session");
+    hub.removeSession(me.account, id);
+    return redirect("/account");
+  }
+  const out = cookies(s).set("session", "", 0);
+  if (action === "sign-out") {
+    await hub.endBrowser(cookies(s).get(req, "session")!);
+    return redirect("/account", [out]);
+  }
+  if (action === "sign-out-everywhere") {
+    const keys = hub.listKeys(me.account);
+    if (!sure) return ask("Sign out everywhere?", `<p>This page is signed out in every browser, and all ${hub.listApps(me.account).length} connected apps are cut off at once.</p>
+      ${keys.length ? `<p>Your API keys keep working unless you revoke them too. Do that if you don't know every one of these:</p>
+      <ul>${keys.map((k) => `<li>${esc(k.name)}, ${k.created_at === null ? "unknown date" : `created ${exact(k.created_at)}`}</li>`).join("")}</ul>` : ""}
+      <p class="soft">You stay signed in at GitHub. On a shared computer, sign out there too.</p>`, "Sign out everywhere",
+      keys.length ? `<p><label><input type="checkbox" name="keys" value="yes"> Revoke all my API keys too</label></p>` : "");
+    hub.signOutEverywhere(me.account, p.get("keys") === "yes");
+    return redirect("/account", [out]);
+  }
+  if (action === "delete-account") {
+    if (!sure) return ask("Delete your account?", `<p class="bad"><b>This can't be undone.</b></p>
+      <ul><li>All your keys, connected apps and sessions end at once.</li>
+      <li>Every conversation you took part in is deleted, for the others in it too.</li>
+      <li>You can't sign in again unless the hub's owner allows you again.</li></ul>`, "Delete account",
+      `<p><label>To confirm, type the name of your account, ${esc(me.account)} <input name="name" required autocomplete="off" autocapitalize="off"></label></p>`);
+    if (p.get("name")?.trim() !== me.account) throw new Refusal("That isn't the name of your account. Nothing was deleted.");
+    hub.removeAccount(me.account);
+    return page(200, "Your account is deleted", "<p>You can close this page.</p>", [out]);
   }
   throw new Refusal("The hub doesn't know this action.");
 }

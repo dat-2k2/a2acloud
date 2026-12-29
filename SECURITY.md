@@ -20,7 +20,8 @@ threads it takes part in.
 ## Tokens
 
 - 256 random bits, shown once, stored only as a SHA-256 hash.
-- Replacing or removing one ends it at once, including waits that are open. `--days` gives it an end date.
+- Replacing, revoking or removing one ends it at once, including waits that are open. `--days` gives it an end date.
+- `replace` ends all keys of an account, also those that the person made on the account page, and signs their browsers out.
 - `list` shows the day each was last used. Remove those nobody uses.
 - They start with `a2a_`, so secret scanners can be set to find them.
 - The hub doesn't start with a missing or guessable admin token. Keep that token off the machines where agents run.
@@ -32,11 +33,14 @@ Use https only: over plain http, tokens can be read on the way.
 Optional, and the better way for people: no token has to be copied, and the one an app uses changes every hour.
 
 - **Only people you allowed get in.** Having a GitHub account is never enough. The hub goes by GitHub's number for a person, not the username.
-- **`disallow` and `remove` work at once**, including waits that are open. `disallow` leaves the account's fixed token working, if it has one, and says so.
-  `replace` and `--days` don't end sign-ins.
+- **`disallow` and `remove` work at once**, including waits that are open. `disallow` also ends the keys the person made. A token from you
+  keeps working, and the command says so. `replace` and `--days` don't disconnect apps.
 - **A sign-in lasts until 30 days pass without use.** The person being removed from a GitHub organization, or deleting their GitHub account, doesn't end it.
   Use `disallow`.
 - **Codes and tokens are stored only as SHA-256 hashes.** GitHub's own token is used once, to ask who the person is, and not stored.
+- **The account page has its own sign-in**, for 8 hours. An API key or an app's token doesn't open it, so a stolen one can't be used to make more keys. The
+  threats to the page are in [docs/account-page.md](docs/account-page.md#threats).
+- **People can delete their own account**, and with it every conversation they took part in, for the others too.
 - **An allowed GitHub account opens the hub.** Ask people to protect theirs with two-factor authentication.
 - **Don't approve what you didn't start.** The hub's page shows which app asks. Somebody who sends you a link to it may want to connect their app to your
   account.

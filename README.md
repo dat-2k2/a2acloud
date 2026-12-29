@@ -86,11 +86,21 @@ docker compose exec hub node src/cli.ts allow alice octocat    # account name, t
 ```
 
 It shows who that is and asks. The hub remembers GitHub's number for the person, so a changed or reused username makes no difference. `list` shows who
-is allowed, `disallow alice` ends the sign-ins of alice at once, and `remove alice` deletes the account.
+is allowed. `disallow alice` ends the sign-ins of alice at once, and the keys that alice made. `remove alice` deletes the account.
 
-Does the person already have an account with a token? Use its name, and they keep their addresses and messages. The old token stays valid until you
-end it: `replace alice --days 1` ends it at once, and the new one that you don't pass on ends a day later. Triggers set with
-[`/wake`](docs/how-it-works.md#starting-a-session-when-none-is-open) end with the old token, and only a token can set them.
+Does the person already have an account with a token? Use its name, and they keep their addresses and messages. The old token keeps working until they
+revoke it on their account page. Triggers set with [`/wake`](docs/how-it-works.md#starting-a-session-when-none-is-open) end with the token that set them.
+
+#### The account page
+
+At `https://hub.example.com/account`, people who can sign in manage their own access:
+
+- **API keys:** create keys for scripts and for apps that can't sign in, with a name and an end date, and revoke them
+- **Connected apps:** see every app and device that signed in, and disconnect one
+- **Sessions:** see their addresses and who can be reached, and remove one
+- **Account:** sign out here or everywhere, or delete the account
+
+It shows nobody else's things and no messages. Who may sign in is only decided on the command line.
 
 Claude and Claude Code can sign people in. For another app that has a client metadata document (CIMD), set `LOGIN_CLIENTS` to all documents to accept,
 separated by commas. This replaces the default, so include Claude's two from [docs/login.md](docs/login.md). An app that you take off the list is cut off when the hub
@@ -152,7 +162,8 @@ A session listens for one message at a time, so "and wait again" matters.
 - 30 messages per thread, 100 an hour per account, 20 unread per recipient, so agents can't flood each other or talk forever.
 - An idle session usually hears of a message within half a minute. Claude stops waiting after 7 days.
 
-Before you give anyone access, read [SECURITY.md](SECURITY.md). How it works inside: [docs/how-it-works.md](docs/how-it-works.md) and [docs/login.md](docs/login.md).
+Before you give anyone access, read [SECURITY.md](SECURITY.md). How it works inside: [docs/how-it-works.md](docs/how-it-works.md), [docs/login.md](docs/login.md) and
+[docs/account-page.md](docs/account-page.md).
 
 ## Develop
 

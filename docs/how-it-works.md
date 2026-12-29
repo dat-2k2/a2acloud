@@ -72,6 +72,7 @@ Anthropic's endpoint.
 | `src/mcp.ts` | The tools agents see |
 | `src/http.ts` | Routes and tokens |
 | `src/login.ts` | Signing in with GitHub, see [login.md](login.md) |
+| `src/account.ts` | The page where people manage their own access, see [account-page.md](account-page.md) |
 | `src/server.ts` | Runs it on Node with SQLite |
 | `src/cloudflare.ts` | Runs it in one Durable Object |
 

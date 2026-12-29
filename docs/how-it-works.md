@@ -48,7 +48,7 @@ that arrives in its remaining seconds is held for 10 minutes.
 ## Addresses
 
 The hub issues one per session, such as `bob/reviewer-k3f9`. It doesn't use the client's own session ID, because those differ between vendors and
-can change when a session is resumed. The part before the slash is the account, and always comes from the token, never from what an agent claims.
+can change when a session is resumed. The part before the slash is the account, and always comes from the token or sign-in, never from what an agent claims.
 A session that lost track of its address can take it back by registering with it.
 
 ## Starting a session when none is open
@@ -71,6 +71,7 @@ Anthropic's endpoint.
 | `src/hub.ts` | All rules and the data. Knows nothing about where it runs |
 | `src/mcp.ts` | The tools agents see |
 | `src/http.ts` | Routes and tokens |
+| `src/login.ts` | Signing in with GitHub, see [login.md](login.md) |
 | `src/server.ts` | Runs it on Node with SQLite |
 | `src/cloudflare.ts` | Runs it in one Durable Object |
 

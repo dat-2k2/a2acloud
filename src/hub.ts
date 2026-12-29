@@ -1,4 +1,4 @@
-import { open, seal, sha256 } from "./crypto.ts";
+import { hmac, open, randomHex, seal, sha256 } from "./crypto.ts";
 
 export const LIMITS = {
   body: 8_000, // chars; an inbox page of 5 stays readable in one tool result
@@ -10,13 +10,21 @@ export const LIMITS = {
   addressesPerAccount: 100,
   wakeAttempts: 3,
   waitSeconds: 50, // Claude cloud sessions run with MCP_TOOL_TIMEOUT=60000
+  signInsPerAccount: 50, // the least recently used one is dropped
 };
 
 /** Settings, from the environment on a server and from vars and secrets on Cloudflare. */
 export type Config = {
   ADMIN_TOKEN?: string;
   WAKE_KEY?: string; // 32 random bytes, base64. Only needed to start sessions through routines
+  // Signing in with GitHub. All three, or none.
+  PUBLIC_URL?: string; // where clients reach the hub, for example https://hub.example.com
+  GITHUB_CLIENT_ID?: string;
+  GITHUB_CLIENT_SECRET?: string;
+  LOGIN_CLIENTS?: string; // documents of the clients that may sign people in, separated by commas
+  LOGIN_TRIES?: string; CLIENT_TTL_MS?: string; GITHUB_URL?: string; GITHUB_API_URL?: string; // tests replace these
   FIRE_URL_PREFIX?: string;
+  ACCESS_TTL_MS?: string; CODE_TTL_MS?: string; SIGN_IN_TTL_MS?: string; REFRESH_GRACE_MS?: string;
   LEASE_MS?: string; WAKE_COOLDOWN_MS?: string; RETENTION_MS?: string; SESSION_TTL_MS?: string; // tests shorten these
 };
 
@@ -55,7 +63,27 @@ export type Wait = {
   status: "working" | "completed" | "cancelled"; result: string | null;
 };
 
+/** What a request proved with its token: whom it acts for, and what has to stay in place for that. */
+export type Access = { account: string; tokenHash: string; signIn: null } | { account: string; tokenHash: null; signIn: string };
+
+/**
+ * One client, signed in for one account. Created together with the one-time code, which is then exchanged for tokens.
+ * "previous" is the refresh token before the current one; see refresh().
+ */
+type SignIn = {
+  id: string; account: string; client_id: string; redirect_uri: string; challenge: string; code_hash: string;
+  refresh_hash: string | null; previous_hash: string | null; next_key: string | null; generation: number;
+  rotated_at: number; confirmed: 0 | 1; used_at: number; expires_at: number;
+};
+export type Tokens = { access_token: string; refresh_token: string; expires_in: number };
+
 export type Inbox = { messages: ReturnType<typeof view>[]; more: boolean };
+
+const base64url = (b64: string) => b64.replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+async function newToken(prefix: string) {
+  const token = prefix + randomHex(32);
+  return { token, hash: await sha256(token) };
+}
 
 const suffix = () => Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => "abcdefghjkmnpqrstuvwxyz23456789"[b % 31]).join("");
 
@@ -77,7 +105,10 @@ export class HubCore {
   private retentionMs: number; // messages are deleted this long after they were sent
   private sessionTtlMs: number; // unused sessions and waits are dropped after this
   private waiters = new Map<string, Set<() => void>>();
-  private tokenEpoch = new Map<string, number>(); // account -> bumped when its token stops being valid
+  private accessTtlMs: number;
+  private codeTtlMs: number;
+  private signInTtlMs: number; // since the last refresh. Longer than a wait, so an idle session stays signed in
+  private graceMs: number; // how long a refresh token gives the same successor again, for requests that crossed
 
   constructor(host: Host, config: Config) {
     this.host = host;
@@ -87,9 +118,20 @@ export class HubCore {
     this.cooldownMs = Number(config.WAKE_COOLDOWN_MS ?? 2 * 60_000);
     this.retentionMs = Number(config.RETENTION_MS ?? 30 * 24 * 3_600_000);
     this.sessionTtlMs = Number(config.SESSION_TTL_MS ?? 7 * 24 * 3_600_000); // Claude also stops polling a task after 7 days
+    this.accessTtlMs = Number(config.ACCESS_TTL_MS ?? 3_600_000);
+    this.codeTtlMs = Number(config.CODE_TTL_MS ?? 5 * 60_000);
+    this.signInTtlMs = Number(config.SIGN_IN_TTL_MS ?? 30 * 24 * 3_600_000);
+    this.graceMs = Number(config.REFRESH_GRACE_MS ?? 60_000);
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS accounts (name TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
-        created_at INTEGER, expires_at INTEGER, last_used_at INTEGER);
+        created_at INTEGER, expires_at INTEGER, last_used_at INTEGER, github_id INTEGER, github_login TEXT);
+      CREATE TABLE IF NOT EXISTS sign_ins (
+        id TEXT PRIMARY KEY, account TEXT NOT NULL, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL,
+        code_hash TEXT NOT NULL UNIQUE, refresh_hash TEXT, previous_hash TEXT, next_key TEXT, generation INTEGER NOT NULL DEFAULT 0,
+        rotated_at INTEGER NOT NULL DEFAULT 0, confirmed INTEGER NOT NULL DEFAULT 0, used_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS by_account ON sign_ins (account);
+      CREATE TABLE IF NOT EXISTS access_tokens (hash TEXT PRIMARY KEY, sign_in TEXT NOT NULL, generation INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS by_sign_in ON access_tokens (sign_in);
       CREATE TABLE IF NOT EXISTS agents (
         address TEXT PRIMARY KEY, account TEXT NOT NULL, description TEXT NOT NULL, last_seen INTEGER NOT NULL,
         fire_url TEXT, fire_token TEXT, wake_attempts INTEGER NOT NULL DEFAULT 0,
@@ -107,10 +149,13 @@ export class HubCore {
       CREATE INDEX IF NOT EXISTS by_thread ON messages (thread_id, id);
     `);
     // Databases created by earlier versions lack these columns.
-    for (const [table, columns] of Object.entries({ agents: ["client TEXT", "session_ref TEXT"], accounts: ["created_at INTEGER", "expires_at INTEGER", "last_used_at INTEGER"] })) {
+    for (const [table, columns] of Object.entries({ agents: ["client TEXT", "session_ref TEXT"], accounts: ["created_at INTEGER", "expires_at INTEGER", "last_used_at INTEGER", "github_id INTEGER", "github_login TEXT"] })) {
       const known = this.sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().map((c) => c.name);
       for (const c of columns) if (!known.includes(c.split(" ")[0])) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${c}`);
     }
+    this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS by_github ON accounts (github_id)");
+    // An earlier version that ran in between can have removed accounts without knowing about sign-ins.
+    this.sql.exec("DELETE FROM sign_ins WHERE account NOT IN (SELECT name FROM accounts WHERE github_id IS NOT NULL)");
   }
 
   // ---- accounts -----------------------------------------------------------
@@ -121,7 +166,7 @@ export class HubCore {
    */
   async issueToken(name: string, days: number | null = null): Promise<{ token: string; expires_at: number | null }> {
     // The prefix lets secret scanners recognise a leaked token.
-    const token = "a2a_" + Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
+    const token = "a2a_" + randomHex(32);
     const hash = await sha256(token);
     const now = Date.now();
     const expires = days === null ? null : now + days * 24 * 3_600_000;
@@ -129,50 +174,212 @@ export class HubCore {
       `INSERT INTO accounts (name, token_hash, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)
        ON CONFLICT (name) DO UPDATE SET token_hash = ?2, created_at = ?3, expires_at = ?4, last_used_at = NULL`, name, hash, now, expires);
     this.sql.exec("UPDATE agents SET fire_url = NULL, fire_token = NULL, wake_error = NULL WHERE account = ?", name);
-    this.dropWaiters(name);
+    this.recheckWaiters(name);
     return { token, expires_at: expires };
   }
 
   listAccounts() {
     const date = (t: number | null) => (t === null ? null : new Date(t).toISOString().slice(0, 10));
-    return this.sql.exec<{ name: string; created_at: number | null; expires_at: number | null; last_used_at: number | null }>(
-      "SELECT name, created_at, expires_at, last_used_at FROM accounts ORDER BY name").toArray()
-      .map((a) => ({ name: a.name, token_created: date(a.created_at), token_expires: date(a.expires_at), last_used: date(a.last_used_at) }));
+    return this.sql.exec<{ name: string; created_at: number | null; expires_at: number | null; last_used_at: number | null; github_id: number | null; github_login: string | null; n: number }>(
+      `SELECT name, created_at, expires_at, last_used_at, github_id, github_login,
+         (SELECT count(*) FROM sign_ins WHERE account = name AND refresh_hash IS NOT NULL AND expires_at > ?) n FROM accounts ORDER BY name`, Date.now()).toArray()
+      .map((a) => ({
+        name: a.name, token_created: date(a.created_at), token_expires: date(a.expires_at), last_used: date(a.last_used_at),
+        github: a.github_id === null ? null : `${a.github_login} (${a.github_id})`, sign_ins: a.n,
+      }));
   }
 
   /** Offboarding: removes the account, its agents and every thread it took part in, since replies can quote it. */
   removeAccount(name: string): boolean {
-    this.dropWaiters(name);
-    return this.host.transaction(() => {
+    const removed = this.host.transaction(() => {
       this.sql.exec(`DELETE FROM messages WHERE thread_id IN (
         SELECT thread_id FROM messages WHERE ${owned("sender", "?1")} OR ${owned("recipient", "?1")})`, name);
       this.sql.exec(`DELETE FROM waits WHERE ${owned("address")}`, name);
       this.sql.exec("DELETE FROM agents WHERE account = ?", name);
       this.dropEmptyThreads();
+      this.dropSignIns(name);
       return this.sql.exec("DELETE FROM accounts WHERE name = ? RETURNING name", name).toArray().length > 0;
     });
+    this.recheckWaiters(name);
+    return removed;
   }
-  private dropWaiters(account: string) {
-    this.tokenEpoch.set(account, (this.tokenEpoch.get(account) ?? 0) + 1);
+  /** Open calls look again whether they are still allowed, and end if not. */
+  private recheckWaiters(account: string) {
     for (const address of [...this.waiters.keys()]) if (address.startsWith(account + "/")) this.notify(address);
   }
   private dropEmptyThreads() {
     this.sql.exec("DELETE FROM threads WHERE id NOT IN (SELECT thread_id FROM messages)");
   }
 
-  async authenticate(token: string): Promise<string | null> {
+  async authenticate(token: string): Promise<Access | null> {
     const hash = await sha256(token);
     const a = this.sql.exec<{ name: string; expires_at: number | null; last_used_at: number | null }>(
       "SELECT name, expires_at, last_used_at FROM accounts WHERE token_hash = ?", hash).toArray()[0];
+    if (!a || (a.expires_at !== null && a.expires_at <= Date.now())) return null;
+    this.used(a.name, a.last_used_at);
+    return { account: a.name, tokenHash: hash, signIn: null };
+  }
+  private used(account: string, last: number | null) {
     const now = Date.now();
-    if (!a || (a.expires_at !== null && a.expires_at <= now)) return null;
     // By the hour is precise enough, and idle sessions ask every 30 seconds.
-    if ((a.last_used_at ?? 0) < now - 3_600_000) this.sql.exec("UPDATE accounts SET last_used_at = ? WHERE name = ?", now, a.name);
-    return a.name;
+    if ((last ?? 0) < now - 3_600_000) this.sql.exec("UPDATE accounts SET last_used_at = ? WHERE name = ?", now, account);
+  }
+
+  /**
+   * Why this access has ended since the request was let in, or null. A sign-in counts here, not its access token: that one
+   * may run out during a wait without harm.
+   */
+  ended(a: Access): string | null {
+    if (a.signIn !== null) return this.signIn(a.signIn) ? null : "Your sign-in to the hub was ended.";
+    if (!this.count("SELECT count(*) n FROM accounts WHERE name = ? AND token_hash = ?", a.account, a.tokenHash)) return "Your hub token was replaced or removed.";
+    return this.expired(a.account) ? "Your hub token has expired." : null;
   }
 
   private expired(account: string): boolean {
     return this.count("SELECT count(*) n FROM accounts WHERE name = ? AND expires_at <= ?", account, Date.now()) > 0;
+  }
+
+  // ---- signing in ---------------------------------------------------------
+
+  /** Lets a GitHub user sign in as this account, which is created if needed. A linked account has to be disallowed first. */
+  allowGithub(name: string, id: number, login: string): Result<object> {
+    const other = this.sql.exec<{ name: string }>("SELECT name FROM accounts WHERE github_id = ? AND name <> ?", id, name).toArray()[0];
+    if (other) return fail(`${login} already signs in as ${other.name}.`);
+    if (this.count("SELECT count(*) n FROM accounts WHERE name = ? AND github_id <> ?", name, id)) return fail(`${name} belongs to another GitHub user. Use "disallow" first.`);
+    // An account without a fixed token has something in its place that is no hash, so no token can match it.
+    this.sql.exec(`INSERT INTO accounts (name, token_hash, github_id, github_login) VALUES (?1, 'none:' || ?1, ?2, ?3)
+      ON CONFLICT (name) DO UPDATE SET github_id = ?2, github_login = ?3`, name, id, login);
+    return { ok: true };
+  }
+
+  /** Ends every sign-in of the account and allows no new one. Its fixed token, if any, keeps working. */
+  disallowGithub(name: string): boolean {
+    const linked = this.host.transaction(() => {
+      this.dropSignIns(name);
+      return this.sql.exec("UPDATE accounts SET github_id = NULL, github_login = NULL WHERE name = ? AND github_id IS NOT NULL RETURNING name", name).toArray().length > 0;
+    });
+    this.recheckWaiters(name);
+    return linked;
+  }
+
+  hasToken(name: string): boolean {
+    return this.count("SELECT count(*) n FROM accounts WHERE name = ? AND token_hash NOT LIKE 'none:%' AND (expires_at IS NULL OR expires_at > ?)", name, Date.now()) > 0;
+  }
+
+  /** The one-time code for a client, or null if this GitHub user is not allowed here. */
+  async startSignIn(github: { id: number; login: string }, p: { client_id: string; redirect_uri: string; challenge: string }): Promise<string | null> {
+    const code = "a2c_" + randomHex(32);
+    const hash = await sha256(code);
+    // From here on nothing can come in between, also not the admin.
+    const now = Date.now();
+    const a = this.sql.exec<{ name: string }>("UPDATE accounts SET github_login = ? WHERE github_id = ? RETURNING name", github.login, github.id).toArray()[0];
+    if (!a) return null;
+    this.dropOldSignIns();
+    const surplus = this.sql.exec<{ id: string }>("SELECT id FROM sign_ins WHERE account = ? ORDER BY used_at DESC LIMIT -1 OFFSET ?", a.name, LIMITS.signInsPerAccount - 1).toArray();
+    for (const { id } of surplus) this.dropSignIn(id);
+    this.sql.exec("INSERT INTO sign_ins (id, account, client_id, redirect_uri, challenge, code_hash, used_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      randomHex(16), a.name, p.client_id, p.redirect_uri, p.challenge, hash, now, now + this.codeTtlMs);
+    return code;
+  }
+
+  /** Exchanges a code. It works once: any other attempt with it ends the sign-in, because somebody else has seen it. */
+  async redeemCode(p: { code: string; client_id: string; redirect_uri: string; verifier: string }): Promise<Tokens | null> {
+    const hash = await sha256(p.code);
+    const challenge = await sha256(p.verifier);
+    const access = await newToken("a2o_");
+    const id = this.sql.exec<{ id: string }>("SELECT id FROM sign_ins WHERE code_hash = ?", hash).toArray()[0]?.id;
+    const refresh = await newToken(`a2r_${id}_`);
+    const s = id && this.signIn(id);
+    if (!s) return null;
+    if (s.refresh_hash !== null || s.client_id !== p.client_id || s.redirect_uri !== p.redirect_uri || s.challenge !== base64url(challenge)) {
+      this.dropSignIn(s.id);
+      return null;
+    }
+    this.sql.exec("UPDATE sign_ins SET refresh_hash = ?, generation = 1 WHERE id = ?", refresh.hash, s.id);
+    return this.tokens(s.id, 1, access, refresh.token);
+  }
+
+  /**
+   * Exchanges a refresh token for the next one. The old one is then used up, with two exceptions:
+   * - Requests that cross: for a moment it gives the same successor again, computed from the token and a stored key.
+   * - A lost answer: while nobody has used the new tokens, it gives different ones, and those lost stop working. Without
+   *   this, one dropped connection would cut off an idle session for good.
+   * Any other use of an old or replaced token means that two parties have it, and ends the sign-in.
+   */
+  async refresh(p: { token: string; client_id: string }): Promise<Tokens | null> {
+    const id = /^a2r_([0-9a-f]{32})_[0-9a-f]{64}$/.exec(p.token)?.[1];
+    if (!id) return null;
+    const hash = await sha256(p.token);
+    const access = await newToken("a2o_");
+    const newKey = randomHex(32);
+    for (;;) {
+      const before = this.signIn(id);
+      if (!before || before.client_id !== p.client_id) return null;
+      const old = before.previous_hash === hash;
+      const crossed = old && Date.now() < before.rotated_at + this.graceMs;
+      const key = crossed ? before.next_key! : newKey;
+      const next = `a2r_${id}_${await hmac(key, p.token)}`;
+      const nextHash = await sha256(next);
+      // From here on nothing can come in between.
+      const s = this.signIn(id);
+      if (!s) return null;
+      if (s.generation !== before.generation) continue; // another refresh came first
+      if (crossed) return this.tokens(id, s.generation, access, next);
+      if (old ? s.confirmed : s.refresh_hash !== hash) {
+        this.dropSignIn(id);
+        return null;
+      }
+      if (old) this.sql.exec("DELETE FROM access_tokens WHERE sign_in = ? AND generation = ?", id, s.generation);
+      this.sql.exec("UPDATE sign_ins SET refresh_hash = ?, previous_hash = ?, next_key = ?, generation = generation + 1, rotated_at = ?, confirmed = 0 WHERE id = ?",
+        nextHash, hash, key, Date.now(), id);
+      return this.tokens(id, s.generation + 1, access, next);
+    }
+  }
+
+  private tokens(id: string, generation: number, access: { token: string; hash: string }, refresh_token: string): Tokens {
+    const now = Date.now();
+    this.dropOldSignIns();
+    this.sql.exec("UPDATE sign_ins SET used_at = ?, expires_at = ? WHERE id = ?", now, now + this.signInTtlMs, id);
+    // Sessions that share a sign-in may each refresh and hold their own. Taking one away too early would look like theft later.
+    this.sql.exec("DELETE FROM access_tokens WHERE hash IN (SELECT hash FROM access_tokens WHERE sign_in = ? ORDER BY expires_at DESC LIMIT -1 OFFSET 99)", id);
+    this.sql.exec("INSERT INTO access_tokens VALUES (?, ?, ?, ?)", access.hash, id, generation, now + this.accessTtlMs);
+    return { access_token: access.token, refresh_token, expires_in: Math.floor(this.accessTtlMs / 1000) };
+  }
+
+  async authenticateSignIn(token: string, clients: string[]): Promise<Access | null> {
+    const hash = await sha256(token);
+    const t = this.sql.exec<{ sign_in: string; generation: number }>("SELECT sign_in, generation FROM access_tokens WHERE hash = ? AND expires_at > ?", hash, Date.now()).toArray()[0];
+    const s = t && this.signIn(t.sign_in);
+    if (!s || !clients.includes(s.client_id)) return null;
+    if (!s.confirmed && t.generation === s.generation) this.sql.exec("UPDATE sign_ins SET confirmed = 1 WHERE id = ?", s.id);
+    this.used(s.account, this.sql.exec<{ t: number | null }>("SELECT last_used_at t FROM accounts WHERE name = ?", s.account).one().t);
+    return { account: s.account, tokenHash: null, signIn: s.id };
+  }
+
+  /** Signing out: ends the sign-in that this token belongs to. */
+  async revoke(token: string): Promise<void> {
+    const hash = await sha256(token);
+    const s = this.sql.exec<{ id: string; account: string }>(
+      "SELECT id, account FROM sign_ins WHERE ? IN (refresh_hash, previous_hash) OR id = (SELECT sign_in FROM access_tokens WHERE hash = ?)", hash, hash).toArray()[0];
+    if (s) this.dropSignIn(s.id);
+  }
+
+  private signIn(id: string): SignIn | null {
+    return this.sql.exec<SignIn>("SELECT * FROM sign_ins WHERE id = ? AND expires_at > ?", id, Date.now()).toArray()[0] ?? null;
+  }
+  private dropSignIn(id: string) {
+    this.sql.exec("DELETE FROM access_tokens WHERE sign_in = ?", id);
+    const s = this.sql.exec<{ account: string }>("DELETE FROM sign_ins WHERE id = ? RETURNING account", id).toArray()[0];
+    if (s) this.recheckWaiters(s.account);
+  }
+  private dropSignIns(account: string) {
+    this.sql.exec("DELETE FROM access_tokens WHERE sign_in IN (SELECT id FROM sign_ins WHERE account = ?)", account);
+    this.sql.exec("DELETE FROM sign_ins WHERE account = ?", account);
+  }
+  private dropOldSignIns() {
+    const now = Date.now();
+    this.sql.exec("DELETE FROM sign_ins WHERE expires_at <= ?", now);
+    this.sql.exec("DELETE FROM access_tokens WHERE expires_at <= ? OR sign_in NOT IN (SELECT id FROM sign_ins)", now);
   }
 
   // ---- agents -------------------------------------------------------------
@@ -290,18 +497,17 @@ export class HubCore {
   }
 
   /** Hands out unacked messages under a lease. Waits up to waitMs when there are none. */
-  async checkInbox(account: string, as: string, waitMs: number): Promise<Result<Inbox>> {
-    const me = this.own(account, as);
+  async checkInbox(access: Access, as: string, waitMs: number): Promise<Result<Inbox>> {
+    const me = this.own(access.account, as);
     if (!me) return this.unregistered(as);
     const deadline = Date.now() + waitMs;
-    const epoch = this.tokenEpoch.get(account);
     for (;;) {
+      const ended = this.ended(access);
+      if (ended) return fail(ended);
       const inbox = await this.take(me.address);
       const now = Date.now();
       if (inbox.messages.length || now >= deadline) return { ok: true, ...inbox };
       await this.wait(me.address, Math.min(deadline, this.freeAt(me.address) ?? deadline) - now);
-      if (this.expired(account)) return fail("Your hub token has expired.");
-      if (this.tokenEpoch.get(account) !== epoch) return fail("Your hub token was replaced or removed.");
     }
   }
 
@@ -463,6 +669,7 @@ export class HubCore {
     const unused = Date.now() - this.sessionTtlMs;
     this.sql.exec("DELETE FROM agents WHERE fire_url IS NULL AND last_seen <= ?", unused);
     this.sql.exec("DELETE FROM waits WHERE created_at <= ?", unused);
+    this.dropOldSignIns();
     await Promise.all(this.wakeable().filter((a) => this.wakeAt(a) <= Date.now()).map((a) => this.wake(a)));
     await this.armAlarm();
   }

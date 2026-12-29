@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { type DetailedTask, type TaskStore, TasksExtension, declaresTasksExtension } from "@modelcontextprotocol/server/ext/tasks";
 import { z } from "zod";
-import { LIMITS, type HubCore, type Wait } from "./hub.ts";
+import { type Access, LIMITS, type HubCore, type Wait } from "./hub.ts";
 
 const INSTRUCTIONS = `Message bus between AI agent sessions, across accounts and vendors.
 1. Call register once. It returns this session's own address, like "alice/reviewer-k3f9". Pass that address as "as" from
@@ -47,7 +47,8 @@ function waitStore(hub: HubCore, account: string): TaskStore {
   };
 }
 
-export function buildServer(hub: HubCore, account: string): McpServer {
+export function buildServer(hub: HubCore, access: Access): McpServer {
+  const { account } = access;
   const tasks = new TasksExtension(waitStore(hub, account), { principal: () => account });
   const server = new McpServer({ name: "a2acloud", version: "0.2.0" }, { instructions: INSTRUCTIONS, extensions: [tasks] });
   const reply = (r: unknown) => ({
@@ -90,8 +91,8 @@ export function buildServer(hub: HubCore, account: string): McpServer {
       + `told when a message arrives, even after you stop. Otherwise it returns after at most ${LIMITS.waitSeconds} seconds.`,
     inputSchema: z.object({ as }),
   }, async (a, ctx) => {
-    if (!declaresTasksExtension(ctx)) return reply(await hub.checkInbox(account, a.as, LIMITS.waitSeconds * 1000));
-    const now = await hub.checkInbox(account, a.as, 0);
+    if (!declaresTasksExtension(ctx)) return reply(await hub.checkInbox(access, a.as, LIMITS.waitSeconds * 1000));
+    const now = await hub.checkInbox(access, a.as, 0);
     if (!now.ok || now.messages.length) return reply(now);
     return tasks.create(ctx, { context: { as: a.as } });
   });
@@ -99,7 +100,7 @@ export function buildServer(hub: HubCore, account: string): McpServer {
   server.registerTool("check_inbox", {
     description: "Read new messages for this session, without waiting.",
     inputSchema: z.object({ as }),
-  }, async (a) => reply(await hub.checkInbox(account, a.as, 0)));
+  }, async (a) => reply(await hub.checkInbox(access, a.as, 0)));
 
   server.registerTool("ack", {
     description: "Confirm you have taken on these messages, so they are not handed out again.",

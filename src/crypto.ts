@@ -5,6 +5,16 @@ export async function sha256(s: string): Promise<string> {
   return b64(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))));
 }
 
+export const randomHex = (bytes: number) => hex(crypto.getRandomValues(new Uint8Array(bytes)));
+const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+
+/** HMAC-SHA-256 in hex. */
+export async function hmac(k: string, text: string): Promise<string> {
+  const e = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", e.encode(k), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return hex(new Uint8Array(await crypto.subtle.sign("HMAC", key, e.encode(text))));
+}
+
 const key = (raw: string) => crypto.subtle.importKey("raw", unb64(raw), "AES-GCM", false, ["encrypt", "decrypt"]);
 
 export async function seal(k: string, text: string): Promise<string> {

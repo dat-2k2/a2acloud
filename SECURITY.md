@@ -25,8 +25,25 @@ threads it takes part in.
 - They start with `a2a_`, so secret scanners can be set to find them.
 - The hub doesn't start with a missing or guessable admin token. Keep that token off the machines where agents run.
 
-These are fixed tokens. The MCP specification's own way is signing in with OAuth, which the hub does not support yet. Use https only: over plain
-http, tokens can be read on the way.
+Use https only: over plain http, tokens can be read on the way.
+
+## Signing in with GitHub
+
+Optional, and the better way for people: no token has to be copied, and the one an app uses changes every hour.
+
+- **Only people you allowed get in.** Having a GitHub account is never enough. The hub goes by GitHub's number for a person, not the username.
+- **`disallow` and `remove` work at once**, including waits that are open. `disallow` leaves the account's fixed token working, if it has one, and says so.
+  `replace` and `--days` don't end sign-ins.
+- **A sign-in lasts until 30 days pass without use.** The person being removed from a GitHub organization, or deleting their GitHub account, doesn't end it.
+  Use `disallow`.
+- **Codes and tokens are stored only as SHA-256 hashes.** GitHub's own token is used once, to ask who the person is, and not stored.
+- **An allowed GitHub account opens the hub.** Ask people to protect theirs with two-factor authentication.
+- **Don't approve what you didn't start.** The hub's page shows which app asks. Somebody who sends you a link to it may want to connect their app to your
+  account.
+- Keep the GitHub client secret like the admin token. To change it, create a new one on GitHub and give it to the hub; people stay signed in.
+
+It has been tested against stand-ins for GitHub and the client, not yet against the real ones. All threats considered, and what stays open, are in
+[docs/login.md](docs/login.md#threats).
 
 ## Backups
 

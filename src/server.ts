@@ -7,6 +7,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as WebStream } from "node:stream/web";
 import { handle, weakAdminToken } from "./http.ts";
+import { loginProblem } from "./login.ts";
 import { type Config, type Host, HubCore, type SqlValue } from "./hub.ts";
 
 const env = process.env as Config & { PORT?: string; HOST?: string; DATA_DIR?: string };
@@ -18,6 +19,10 @@ if (weakAdminToken(env.ADMIN_TOKEN)) {
 }
 if (env.WAKE_KEY && Buffer.from(env.WAKE_KEY, "base64").length !== 32) {
   console.error("WAKE_KEY must be 32 bytes in base64. Set it to the output of: openssl rand -base64 32");
+  process.exit(1);
+}
+if (loginProblem(env)) {
+  console.error(loginProblem(env));
   process.exit(1);
 }
 
@@ -82,9 +87,12 @@ const server = createServer(async (req, res) => {
     const headers = new Headers(Object.entries(req.headers).flatMap(([k, v]) => (v === undefined ? [] : Array.isArray(v) ? v.map((x) => [k, x]) : [[k, v]])) as [string, string][]);
     // The body stays unread until handle() has checked the token, so strangers can't fill the memory.
     const body = req.method === "GET" ? undefined : (Readable.toWeb(req) as unknown as ReadableStream);
-    const response = await handle(new Request(`http://hub${req.url}`, { method: req.method, headers, body, signal: gone.signal, duplex: "half" } as RequestInit), hub, env);
+    // Behind a proxy, the last address in this header is the one the proxy saw.
+    const from = req.headers["x-forwarded-for"]?.toString().split(",").at(-1)!.trim() ?? req.socket.remoteAddress ?? "";
+    const response = await handle(new Request(`http://hub${req.url}`, { method: req.method, headers, body, signal: gone.signal, duplex: "half" } as RequestInit), hub, env, from);
     // An unread rest of the body ends with the connection.
-    res.writeHead(response.status, { ...Object.fromEntries(response.headers), ...(response.status >= 400 ? { connection: "close" } : {}) });
+    const cookies = response.headers.getSetCookie();
+    res.writeHead(response.status, { ...Object.fromEntries(response.headers), ...(cookies.length ? { "set-cookie": cookies } : {}), ...(response.status >= 400 ? { connection: "close" } : {}) });
     res.flushHeaders();
     if (response.body) await pipeline(Readable.fromWeb(response.body as unknown as WebStream), res);
     else res.end();

@@ -6,6 +6,7 @@
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "Hub" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
-  // Secrets (.dev.vars locally, `wrangler secret put` when deployed): ADMIN_TOKEN, and WAKE_KEY if you start sessions through routines
+  // Secrets (.dev.vars locally, `wrangler secret put` when deployed): ADMIN_TOKEN, WAKE_KEY if you start sessions through routines,
+  // and PUBLIC_URL, GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET for signing in with GitHub
   "observability": { "enabled": true }
 }

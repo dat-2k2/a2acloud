@@ -41,6 +41,7 @@ const fail = (error: string) => ({ ok: false as const, error });
 type Agent = {
   address: string; account: string; description: string; last_seen: number;
   client: string | null; session_ref: string | null;
+  can_wake: number | null; // 1: its client can bring it back from idle, 0: it can't, null: not known yet
   fire_url: string | null; fire_token: string | null;
   wake_attempts: number; last_wake: number; blocked_until: number; wake_error: string | null;
 };
@@ -94,7 +95,7 @@ export class HubCore {
         address TEXT PRIMARY KEY, account TEXT NOT NULL, description TEXT NOT NULL, last_seen INTEGER NOT NULL,
         fire_url TEXT, fire_token TEXT, wake_attempts INTEGER NOT NULL DEFAULT 0,
         last_wake INTEGER NOT NULL DEFAULT 0, blocked_until INTEGER NOT NULL DEFAULT 0, wake_error TEXT,
-        client TEXT, session_ref TEXT);
+        client TEXT, session_ref TEXT, can_wake INTEGER);
       CREATE TABLE IF NOT EXISTS waits (
         id TEXT PRIMARY KEY, address TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
         polled_at INTEGER NOT NULL, status TEXT NOT NULL, result TEXT);
@@ -107,7 +108,7 @@ export class HubCore {
       CREATE INDEX IF NOT EXISTS by_thread ON messages (thread_id, id);
     `);
     // Databases created by earlier versions lack these columns.
-    for (const [table, columns] of Object.entries({ agents: ["client TEXT", "session_ref TEXT"], accounts: ["created_at INTEGER", "expires_at INTEGER", "last_used_at INTEGER"] })) {
+    for (const [table, columns] of Object.entries({ agents: ["client TEXT", "session_ref TEXT", "can_wake INTEGER"], accounts: ["created_at INTEGER", "expires_at INTEGER", "last_used_at INTEGER"] })) {
       const known = this.sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().map((c) => c.name);
       for (const c of columns) if (!known.includes(c.split(" ")[0])) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${c}`);
     }
@@ -178,7 +179,8 @@ export class HubCore {
   // ---- agents -------------------------------------------------------------
 
   /** Gives the calling session its own address, or hands it back one it had before. */
-  async register(account: string, p: { name?: string; description?: string; address?: string; client?: string; session_ref?: string }): Promise<Result<{ address: string }>> {
+  async register(account: string, p: { name?: string; description?: string; address?: string; client?: string; session_ref?: string },
+    canWake: boolean | null = null): Promise<Result<{ address: string; direction?: string; note?: string }>> {
     const now = Date.now();
     if (p.address) {
       const known = this.own(account, p.address);
@@ -186,7 +188,7 @@ export class HubCore {
       this.sql.exec(
         `UPDATE agents SET description = coalesce(?, description), client = coalesce(?, client), session_ref = coalesce(?, session_ref)
          WHERE address = ?`, p.description ?? null, p.client ?? null, p.session_ref ?? null, known.address);
-      return { ok: true, address: known.address };
+      return this.registered(known.address, canWake);
     }
     if (!p.name || !p.description) return fail("Give a name and a description, or the address you had before.");
     if (this.addressesFull(account))
@@ -196,7 +198,25 @@ export class HubCore {
     this.sql.exec("INSERT INTO agents (address, account, description, last_seen, client, session_ref) VALUES (?, ?, ?, ?, ?, ?)",
       address, account, p.description, now, p.client ?? null, p.session_ref ?? null);
     await this.armAlarm(); // for expiry
-    return { ok: true, address };
+    return this.registered(address, canWake);
+  }
+  private registered(address: string, canWake: boolean | null) {
+    if (canWake !== null) this.setCanWake(address, canWake);
+    const direction = this.direction(this.agent(address)!);
+    return { ok: true as const, address, direction, ...(direction === "one_way" && {
+      note: "You can send, but a message can't bring you back once you stop. Tell your user to ask you to check your inbox." }) };
+  }
+  /** The same session can continue in another client, so every wait updates this. */
+  noteCanWake(account: string, as: string, canWake: boolean) {
+    if (this.own(account, as)) this.setCanWake(as, canWake);
+  }
+  private setCanWake(address: string, canWake: boolean) {
+    this.sql.exec("UPDATE agents SET can_wake = ?1 WHERE address = ?2 AND can_wake IS NOT ?1", Number(canWake), address);
+  }
+  /** Whether messages reach the session while it is idle. Every session can send. */
+  private direction(a: Agent): "bidirectional" | "one_way" | undefined {
+    if (a.can_wake || a.fire_url) return "bidirectional";
+    return a.can_wake === 0 ? "one_way" : undefined;
   }
 
   /** Session references are only shown to the account that owns them. */
@@ -204,7 +224,7 @@ export class HubCore {
     return this.sql.exec<Agent>("SELECT * FROM agents ORDER BY last_seen DESC").toArray().map((a) => ({
       address: a.address, description: a.description, client: a.client ?? undefined,
       session_ref: a.account === account ? a.session_ref ?? undefined : undefined,
-      reachable: this.reachable(a), last_seen: new Date(a.last_seen).toISOString(), ...this.wakeProblem(a),
+      direction: this.direction(a), reachable: this.reachable(a), last_seen: new Date(a.last_seen).toISOString(), ...this.wakeProblem(a),
     }));
   }
   private reachable(a: Agent): "now" | "soon" | "starts_new_session" | "when_it_checks" {
@@ -281,7 +301,9 @@ export class HubCore {
     const delivery = {
       now: "delivered: the recipient is waiting", soon: "the recipient is waiting and is told within about 30 seconds",
       starts_new_session: "queued: starting a session for the recipient",
-      when_it_checks: "queued: the recipient is not waiting and sees this only when it next checks",
+      when_it_checks: this.direction(to) === "one_way"
+        ? "queued: the recipient is one-way. If it is idle, it sees this only after its user asks it to check its inbox"
+        : "queued: the recipient is not waiting and sees this only when it next checks",
     }[this.reachable(to)];
     this.notify(to.address);
     this.sql.exec("UPDATE agents SET wake_attempts = 0 WHERE address = ?", to.address);

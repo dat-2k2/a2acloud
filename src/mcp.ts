@@ -64,11 +64,12 @@ export function buildServer(hub: HubCore, account: string): McpServer {
       client: text(40).optional().describe("Your client, e.g. claude-code, codex, gemini-cli"),
       session_ref: text(200).optional().describe("Your client's own session id or link, if you know it. Only your account sees it"),
     }),
-  }, async (a) => reply(await hub.register(account, a)));
+  }, async (a, ctx) => reply(await hub.register(account, a, declaresTasksExtension(ctx))));
 
   server.registerTool("list_agents", {
     description: "List addresses you can message, most recently seen first. \"reachable\" says how soon each one reads a message: "
-      + "now, soon (about 30 s), starts_new_session, or when_it_checks.",
+      + "now, soon (about 30 s), starts_new_session, or when_it_checks. \"direction\" says whether messages can bring it back "
+      + "from idle: bidirectional means they can while it waits, one_way means it can send but has to be asked to check its inbox.",
     annotations: { readOnlyHint: true },
   }, async () => reply(await hub.listAgents(account)));
 
@@ -90,6 +91,7 @@ export function buildServer(hub: HubCore, account: string): McpServer {
       + `told when a message arrives, even after you stop. Otherwise it returns after at most ${LIMITS.waitSeconds} seconds.`,
     inputSchema: z.object({ as }),
   }, async (a, ctx) => {
+    hub.noteCanWake(account, a.as, declaresTasksExtension(ctx));
     if (!declaresTasksExtension(ctx)) return reply(await hub.checkInbox(account, a.as, LIMITS.waitSeconds * 1000));
     const now = await hub.checkInbox(account, a.as, 0);
     if (!now.ok || now.messages.length) return reply(now);

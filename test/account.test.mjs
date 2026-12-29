@@ -41,7 +41,7 @@ async function connect(id, login) {
 let n = 0;
 const newId = () => (++n).toString(16).padStart(32, "0");
 const create = async (b, name = "ci", days = "30") => {
-  const r = await b.act({ action: "create-key", id: newId(), name, days });
+  const r = await b.act({ action: "create-key", form: newId(), name, days });
   return { ...r, key: r.html.match(/a2a_[0-9a-f]{64}/)?.[0] };
 };
 /** The ID in the row that contains this text. */
@@ -68,6 +68,7 @@ test("a key is shown once, works until it is revoked, and then ends its waits", 
   await until(async () => (await s.call("list_agents"))[0].reachable === "now");
   const id = idOf(list, "build &");
   const ask = await b.act({ action: "revoke-key", id });
+  assert.ok(!ask.html.includes("<deploy>") && !(await b.act({ action: "sign-out-everywhere" })).html.includes("<deploy>"));
   assert.match(ask.html, /Revoke this key\?/);
   assert.equal(await works(key), true, "asking changes nothing");
   assert.equal((await b.act({ action: "revoke-key", id, sure: "yes" })).to, "/account");
@@ -78,17 +79,19 @@ test("a key is shown once, works until it is revoked, and then ends its waits", 
 
 test("sending the form twice makes one key, and the number of keys is limited", async () => {
   const b = await ann();
-  const id = newId();
-  const twice = await Promise.all([1, 2].map(() => b.act({ action: "create-key", id, name: "twice", days: "" })));
+  const again = { action: "create-key", form: newId(), name: "twice", days: "" };
+  const twice = await Promise.all([1, 2].map(() => b.act(again)));
   assert.deepEqual(twice.map((r) => r.status).sort(), [200, 409]);
+  await b.act({ action: "revoke-key", id: idOf((await b.go("/account")).html, ">twice<"), sure: "yes" });
+  assert.equal((await b.act(again)).status, 409, "a revoked key doesn't come back with its form");
   let made = 0;
   while ((await create(b, `k${made}`)).key) made++;
-  assert.ok(made < 20);
+  assert.ok(made <= 20);
   assert.match((await create(b)).html, /20 keys/);
   await hub.account("ann"); // the admin's "replace" ends them all
   const c = await ann();
   assert.equal((await c.go("/account")).html.match(/value="revoke-key"/g).length, 1);
-  for (const [name, days] of [["", "30"], ["x".repeat(61), "30"], ["a\nb", "30"], ["x", "0"], ["x", "1.5"], ["x", "9999"], ["x", "soon"]])
+  for (const [name, days] of [["", "30"], ["x".repeat(61), "30"], ["a\nb", "30"], ["a\u202eb", "30"], ["\u200b", "30"], ["x", "0"], ["x", "1.5"], ["x", "9999"], ["x", "soon"]])
     assert.equal((await create(c, name, days)).status, 400, `${name} ${days}`);
 });
 
@@ -113,7 +116,7 @@ test("disallowing someone ends the page and the keys they made, but not the admi
   await hub.http("/admin/github", hub.admin, "DELETE", { name: "ben" });
   assert.deepEqual([await works(key), await works(token)], [false, true]);
   assert.ok((await b.go("/account")).html.includes("Sign in with GitHub"));
-  assert.equal((await b.post("/account", { action: "create-key", id: newId(), name: "x", days: "" })).status, 403);
+  assert.equal((await b.post("/account", { action: "create-key", form: newId(), name: "x", days: "" })).status, 403);
   await hub.http("/admin/github", hub.admin, "PUT", { name: "ben", id: 2, login: "ben-gh" });
 });
 
@@ -125,6 +128,12 @@ test("a trigger ends with the key that set it, also when the key is revoked whil
   const other = await hub.session(await hub.account("cleo"));
   const how = async () => (await other.call("list_agents")).find((a) => a.address === "ann/worker").reachable;
   assert.equal(await how(), "starts_new_session");
+  const role = await hub.session(key); // also said while the role is waiting
+  const waiting = role.call("wait_for_message", { as: "worker" });
+  await until(async () => (await how()) === "now");
+  assert.match((await b.act({ action: "remove-session", id: "ann/worker" })).html, /trigger that starts new sessions/);
+  await other.call("send", { as: (await other.call("register", { name: "c", description: "c" })).address, to: "ann/worker", body: "x" });
+  await waiting; await role.close();
   let send;
   const body = new ReadableStream({ start(c) { send = c; } });
   const slow = fetch(hub.url + "/wake", { method: "PUT", duplex: "half", body, headers: { authorization: `Bearer ${key}` } });
@@ -145,7 +154,6 @@ test("one person can't reach another's keys by changing an ID", async () => {
   const b = await ben();
   assert.ok(!(await b.go("/account")).html.includes(">mine<"));
   for (const sure of ["", "yes"]) assert.equal((await b.act({ action: "revoke-key", id, sure })).status, 404);
-  assert.equal((await b.act({ action: "create-key", id, name: "same id", days: "" })).status, 409);
   assert.equal(await works(key), true);
 });
 
@@ -161,7 +169,7 @@ test("connected apps are listed, and disconnecting one ends it and its waits at 
   const ids = [...html.matchAll(/name="id" value="([^"]+)">\s*<button name="action" value="disconnect-app"/g)].map((m) => m[1]);
   assert.equal(ids.length, 2);
   for (const sure of ["", "yes"]) assert.equal((await (await ben()).act({ action: "disconnect-app", id: ids[0], sure })).status, 404);
-  assert.match((await b.act({ action: "disconnect-app", id: ids[0] })).html, /Disconnect this app\?/);
+  assert.match((await b.act({ action: "disconnect-app", id: ids[0] })).html, /Disconnect this app\?.*Test &#60;App&#62;/s);
   assert.deepEqual([await works(one.access_token), await works(two.access_token)], [true, true]);
   for (const id of ids) {
     assert.equal((await b.act({ action: "disconnect-app", id, sure: "yes" })).to, "/account");
@@ -188,15 +196,20 @@ test("a session is listed with what agents wrote about it, harmlessly, and remov
   assert.equal((await (await ben()).act({ action: "remove-session", id: address, sure: "yes" })).status, 404);
   assert.equal((await b.act({ action: "remove-session", id: lead, sure: "yes" })).status, 404);
 
-  const task = await (await hub.modern((await create(b, "bg")).key)).call("wait_for_message", { as: address });
+  const bg = await hub.modern((await create(b, "bg")).key);
   const waiting = s.call("wait_for_message", { as: address });
   await until(async () => (await cleo.call("list_agents")).find((a) => a.address === address).reachable === "now");
+  assert.ok(!(await b.act({ action: "remove-session", id: address })).html.includes("trigger"));
   assert.match((await b.act({ action: "remove-session", id: address })).html, /never delivered.*30 days old.*isn't stopped/s);
   const time = Date.now();
   await b.act({ action: "remove-session", id: address, sure: "yes" });
   assert.match((await waiting).error, /not an address of your account/);
   assert.ok(Date.now() - time < 1500);
-  assert.ok(task.task);
+  const back = (await s.call("register", { name: "bg", description: "b" })).address;
+  const { task } = await bg.call("wait_for_message", { as: back });
+  await b.act({ action: "remove-session", id: back, sure: "yes" });
+  assert.equal((await bg.tasks.get(task.taskId)).status, "cancelled");
+  await bg.close();
   assert.ok(!(await b.go("/account")).html.includes(address));
   assert.match((await cleo.call("send", { as: lead, to: address, body: "x" })).error, /No agent/);
 
@@ -222,11 +235,19 @@ test("signing out here ends this browser only; signing out everywhere ends apps 
   b.jar.set("a2a-session", cookie);
   assert.ok((await b.go("/account")).html.includes("Sign in with GitHub"), "the old cookie is worth nothing");
   assert.equal(await works(app.access_token), true);
-  assert.match((await c.act({ action: "sign-out-everywhere" })).html, /kept, created/);
+  assert.match((await c.act({ action: "sign-out-everywhere" })).html, /kept<\/bdi>, created/);
   assert.equal(await works(app.access_token), true, "asking changes nothing");
   const d = await ann();
+  const s = await hub.session(app.access_token);
+  const x = (await s.call("register", { name: "w", description: "w" })).address;
+  const waiting = s.call("wait_for_message", { as: x });
+  await until(async () => (await s.call("list_agents")).find((a) => a.address === x).reachable === "now");
+  const time = Date.now();
   await c.act({ action: "sign-out-everywhere", sure: "yes" });
   assert.deepEqual([await works(app.access_token), await works(key)], [false, true]);
+  assert.match((await waiting).error, /ended/);
+  assert.ok(Date.now() - time < 3000, "at once");
+  await s.close().catch(() => {});
   for (const x of [c, d]) assert.ok((await x.go("/account")).html.includes("Sign in with GitHub"));
   await (await ann()).act({ action: "sign-out-everywhere", sure: "yes", keys: "yes" });
   assert.equal(await works(key), false);
@@ -235,6 +256,7 @@ test("signing out here ends this browser only; signing out everywhere ends apps 
 test("deleting the account takes its name, and lets nobody back in", async () => {
   await hub.http("/admin/github", hub.admin, "PUT", { name: "dan", id: 4, login: "dan-gh" });
   const b = await visit(4, "dan-gh");
+  const cookie = b.jar.get("a2a-session");
   const { key } = await create(b);
   const app = await connect(4, "dan-gh");
   assert.match((await b.act({ action: "delete-account" })).html, /can't be undone.*for the others in it too/s);
@@ -244,6 +266,10 @@ test("deleting the account takes its name, and lets nobody back in", async () =>
   assert.match((await b.act({ action: "delete-account", sure: "yes", name: "dan" })).html, /is deleted/);
   assert.deepEqual([await works(key), await works(app.access_token)], [false, false]);
   assert.equal((await visit(4, "dan-gh")).last.status, 403);
+  await hub.http("/admin/github", hub.admin, "PUT", { name: "dan", id: 4, login: "dan-gh" });
+  b.jar.set("a2a-session", cookie);
+  assert.ok((await b.go("/account")).html.includes("Sign in with GitHub"), "allowed again, but the old browser session is gone");
+  await hub.http("/admin/accounts", hub.admin, "DELETE", { name: "dan" });
   assert.ok(!(await (await hub.http("/admin/accounts", hub.admin)).text()).includes("dan"));
 });
 
@@ -279,6 +305,49 @@ test("the cookie is new at every sign-in, and a planted one opens nothing", asyn
   const set = one.last.headers.getSetCookie().find((c) => c.startsWith("a2a-session="));
   assert.match(set, /^a2a-session=a2s_[0-9a-f]{64}; Path=\/; Max-Age=28800; HttpOnly; SameSite=Lax$/);
   assert.notEqual(one.jar.get("a2a-session"), two.jar.get("a2a-session"));
+});
+
+test("signing in again ends the browser's earlier session, and an account has ten at most", async () => {
+  const b = await ann();
+  const old = b.jar.get("a2a-session");
+  const tab = browser(hub); // was opened before signing in, in the same browser
+  const away = await tab.post("/account", { ...tab.fields((await tab.go("/account")).html), action: "sign-in" });
+  tab.jar.set("a2a-session", old);
+  github.user = { id: 1, login: "ann-gh" };
+  await tab.go((await fetch(away.to, { redirect: "manual" })).headers.get("location"));
+  assert.notEqual(tab.jar.get("a2a-session"), old);
+  assert.ok((await b.go("/account")).html.includes("Sign in with GitHub"));
+  for (let i = 0; i < 10; i++) await ann();
+  assert.ok((await tab.go("/account")).html.includes("Sign in with GitHub"));
+});
+
+test("someone who is disallowed while their form arrives changes nothing", async () => {
+  await hub.http("/admin/github", hub.admin, "PUT", { name: "eli", id: 5, login: "eli-gh" });
+  const b = await visit(5, "eli-gh");
+  const body = new URLSearchParams({ secret: b.fields((await b.go("/account")).html).secret, action: "delete-account", sure: "yes", name: "eli" }).toString();
+  let send;
+  const slow = b.go("/account", { method: "POST", duplex: "half", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new ReadableStream({ start(c) { send = c; } }) });
+  send.enqueue(new TextEncoder().encode(body.slice(0, 20)));
+  await sleep(300);
+  await hub.http("/admin/github", hub.admin, "DELETE", { name: "eli" });
+  send.enqueue(new TextEncoder().encode(body.slice(20))); send.close();
+  assert.equal((await slow).status, 403);
+  assert.match(await (await hub.http("/admin/accounts", hub.admin)).text(), /"eli"/);
+});
+
+test("a stream that only listens ends with the key too", async () => {
+  const b = await ann();
+  const { key } = await create(b, "listener");
+  const listen = () => fetch(hub.url + "/mcp", { method: "POST", signal: AbortSignal.timeout(10_000), headers: { authorization: `Bearer ${key}`, "content-type": "application/json",
+    accept: "application/json, text/event-stream", "mcp-protocol-version": "2026-07-28", "mcp-method": "subscriptions/listen" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "subscriptions/listen", params: { notifications: { toolsListChanged: true }, _meta: {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": { name: "t", version: "0" }, "io.modelcontextprotocol/clientCapabilities": {} } } }) });
+  const [first, ...rest] = await Promise.all(Array.from({ length: 3 }, listen));
+  assert.equal(first.status, 200, await (first.ok ? "" : first.text()));
+  const ends = Promise.all([first, ...rest].map((r) => r.text().catch(() => {})));
+  assert.equal(await Promise.race([ends.then(() => "ended"), sleep(500).then(() => "open")]), "open");
+  await b.act({ action: "revoke-key", id: idOf((await b.go("/account")).html, ">listener<"), sure: "yes" });
+  assert.equal(await Promise.race([ends.then(() => "ended"), sleep(3000).then(() => "open")]), "ended");
 });
 
 test("the page allows no scripts and no frames", async () => {

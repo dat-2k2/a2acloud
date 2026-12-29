@@ -51,7 +51,7 @@ const fail = (error: string) => ({ ok: false as const, error });
 type Agent = {
   address: string; account: string; description: string; last_seen: number;
   client: string | null; session_ref: string | null;
-  fire_url: string | null; fire_token: string | null;
+  fire_url: string | null; fire_token: string | null; fire_key: string | null;
   wake_attempts: number; last_wake: number; blocked_until: number; wake_error: string | null;
 };
 type Message = {
@@ -110,6 +110,7 @@ export class HubCore {
   private cooldownMs: number; // 2 min = at most 30 fires/hour, the documented per-routine limit
   private retentionMs: number; // messages are deleted this long after they were sent
   private sessionTtlMs: number; // unused sessions and waits are dropped after this
+  private streams = new Set<{ access: Access; end: () => void }>();
   private waiters = new Map<string, Set<() => void>>();
   private accessTtlMs: number;
   private codeTtlMs: number;
@@ -145,6 +146,7 @@ export class HubCore {
       CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, account TEXT NOT NULL, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE,
         created_at INTEGER, expires_at INTEGER, last_used_at INTEGER,
         own INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS used_forms (id TEXT PRIMARY KEY, until INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS keys_by_account ON api_keys (account);
       CREATE TABLE IF NOT EXISTS browsers (hash TEXT PRIMARY KEY, account TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS agents (
@@ -174,7 +176,8 @@ export class HubCore {
     this.host.transaction(() => {
       for (const a of this.sql.exec<{ name: string; token_hash: string; created_at: number | null; expires_at: number | null; last_used_at: number | null }>(
         "SELECT * FROM accounts WHERE token_hash <> 'none:' || name").toArray()) {
-        for (const k of this.listKeys(a.name)) this.dropKey(k.id);
+        this.sql.exec("DELETE FROM api_keys WHERE account = ?", a.name);
+        this.sql.exec("DELETE FROM browsers WHERE account = ?", a.name);
         const id = randomHex(16);
         this.sql.exec("INSERT INTO api_keys VALUES (?, ?, 'token', ?, ?, ?, ?, 0)", id, a.name, a.token_hash, a.created_at, a.expires_at, a.last_used_at);
         this.sql.exec("UPDATE agents SET fire_key = ? WHERE account = ? AND fire_url IS NOT NULL", id, a.name);
@@ -219,7 +222,8 @@ export class HubCore {
       .map((a) => {
         const keys = this.listKeys(a.name); // the newest first
         return {
-          name: a.name, keys: keys.length, token_created: date(keys[0]?.created_at ?? null), token_expires: date(keys[0]?.expires_at ?? null),
+          name: a.name, keys: keys.length, token_created: date(keys[0]?.created_at ?? null),
+          token_expires: date(keys.some((k) => k.expires_at === null) ? null : Math.max(...keys.map((k) => k.expires_at!), 0) || null), // the last one
           last_used: date(a.last_used_at), github: a.github_id === null ? null : `${a.github_login} (${a.github_id})`, sign_ins: a.n,
         };
       });
@@ -241,8 +245,21 @@ export class HubCore {
     this.recheckWaiters(name);
     return removed;
   }
+  /** For streams that stay open without asking the hub anything. Calls "end" when the access ends. An account can have 20. */
+  watch(access: Access, end: () => void) {
+    const mine = [...this.streams].filter((s) => s.access.account === access.account);
+    if (mine.length >= 20) this.endStream(mine[0]);
+    const stream = { access, end };
+    this.streams.add(stream);
+    return () => this.streams.delete(stream);
+  }
+  private endStream(s: { access: Access; end: () => void }) {
+    this.streams.delete(s);
+    s.end();
+  }
   /** Open calls look again whether they are still allowed, and end if not. */
   private recheckWaiters(account: string) {
+    for (const s of [...this.streams]) if (s.access.account === account && this.ended(s.access)) this.endStream(s);
     for (const address of [...this.waiters.keys()]) if (address.startsWith(account + "/")) this.notify(address);
   }
   private dropEmptyThreads() {
@@ -303,14 +320,16 @@ export class HubCore {
   listKeys(account: string): ApiKey[] {
     return this.sql.exec<ApiKey>("SELECT id, name, created_at, expires_at, last_used_at FROM api_keys WHERE account = ? ORDER BY created_at DESC, rowid DESC", account).toArray();
   }
-  /** The page chooses the ID, so that sending a form twice doesn't create two keys. */
-  async createKey(by: Browser, p: { id: string; name: string; days: number | null }): Promise<Result<{ token: string }>> {
+  /** Each form works once, also after its key was revoked: browsers can send one again. */
+  async createKey(by: Browser, p: { form: string; name: string; days: number | null }): Promise<Result<{ token: string }>> {
     const { token, hash } = await newKey();
     const now = Date.now();
     if (!this.browserByHash(by.hash)) return fail("You were signed out.");
     if (this.listKeys(by.account).length >= LIMITS.keysPerAccount) return fail(`An account can have ${LIMITS.keysPerAccount} keys. Revoke one first.`);
-    if (this.count("SELECT count(*) n FROM api_keys WHERE id = ?", p.id)) return fail("This key exists already. Its value was shown when it was created. If you don't have it, revoke the key and create another one.");
-    this.sql.exec("INSERT INTO api_keys VALUES (?, ?, ?, ?, ?, ?, NULL, 1)", p.id, by.account, p.name, hash, now, p.days === null ? null : now + p.days * 24 * 3_600_000);
+    this.sql.exec("DELETE FROM used_forms WHERE until <= ?", now);
+    if (!this.sql.exec("INSERT OR IGNORE INTO used_forms VALUES (?, ?) RETURNING id", p.form, now + this.browserTtlMs).toArray().length)
+      return fail("This key was created already, and its value was shown then. If you don't have it, revoke the key and create another one.");
+    this.sql.exec("INSERT INTO api_keys VALUES (?, ?, ?, ?, ?, ?, NULL, 1)", randomHex(16), by.account, p.name, hash, now, p.days === null ? null : now + p.days * 24 * 3_600_000);
     return { ok: true, token };
   }
   revokeKey(account: string, id: string): boolean {
@@ -339,7 +358,8 @@ export class HubCore {
 
   /** The account's own addresses, as its sessions see them. */
   listSessions(account: string) {
-    return this.listAgents(account).filter((a) => a.address.startsWith(account + "/"));
+    return this.listAgents(account).filter((a) => a.address.startsWith(account + "/"))
+      .map((a) => ({ ...a, has_trigger: Boolean(this.agent(a.address)?.fire_url) }));
   }
   /** Its unread messages count as read, so that a role of the same name doesn't get them later. Conversations stay for both sides. */
   removeSession(account: string, address: string): boolean {
@@ -544,7 +564,7 @@ export class HubCore {
   private reachable(a: Agent): "now" | "soon" | "starts_new_session" | "when_it_checks" {
     if (this.waiters.has(a.address)) return "now";
     if (this.hasOpenWait(a.address)) return "soon";
-    return a.fire_url ? "starts_new_session" : "when_it_checks";
+    return a.fire_url && this.keyWorks(a.fire_key) ? "starts_new_session" : "when_it_checks";
   }
   /** Clients poll at most 30 s apart, so a wait nobody polled for 90 s belongs to a session that is gone. */
   private hasOpenWait(address: string): boolean {
@@ -782,9 +802,12 @@ export class HubCore {
     if (this.hasOpenWait(a.address)) t += this.leaseMs;
     return Math.max(t, a.last_wake + this.cooldownMs, a.blocked_until);
   }
+  /** A trigger works as long as the key that set it. */
+  private keyWorks(id: string | null): boolean {
+    return id !== null && this.count("SELECT count(*) n FROM api_keys WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)", id, Date.now()) > 0;
+  }
   private wakeable(): Agent[] {
-    return this.sql.exec<Agent>(`SELECT * FROM agents WHERE fire_url IS NOT NULL
-      AND fire_key IN (SELECT id FROM api_keys WHERE expires_at IS NULL OR expires_at > ?)`, Date.now()).toArray();
+    return this.sql.exec<Agent>("SELECT * FROM agents WHERE fire_url IS NOT NULL").toArray().filter((a) => this.keyWorks(a.fire_key));
   }
   private async armAlarm() {
     const oldest = this.sql.exec<{ created_at: number }>("SELECT created_at FROM messages ORDER BY id LIMIT 1").toArray()[0];

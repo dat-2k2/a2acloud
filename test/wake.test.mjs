@@ -77,3 +77,14 @@ test("wake url must be a routine endpoint", async () => {
     assert.equal((await hub.http("/wake", tokA, "PUT", { role: "lead", url, token: "t" })).status, 400, url);
 });
 
+test("a trigger stops when its key is replaced", async () => {
+  const s = await hub.session(tokA);
+  const token = await hub.account("dee");
+  assert.equal((await hub.http("/wake", token, "PUT", { role: "r", description: "r", url: `${fire.prefix}trig_9/fire`, token: "t" })).status, 200);
+  await hub.account("dee");
+  fire.fires = [];
+  await s.call("send", { as: lead, to: "dee/r", body: "x" });
+  await sleep(1500);
+  assert.equal(fire.fires.filter((f) => f.url.includes("trig_9")).length, 0);
+  await s.close();
+});

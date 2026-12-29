@@ -78,6 +78,7 @@ People add only the hub's address and sign in with GitHub in their browser. Nobo
 3. Give both values to the hub:
    - **Docker:** put `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` in `.env`, then `docker compose up -d`. If you run the hub without `compose.yaml`, also
      set `PUBLIC_URL=https://hub.example.com`.
+   - **Node without Docker:** set `PUBLIC_URL`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` in the environment, next to `ADMIN_TOKEN`.
    - **Cloudflare:** run `npx wrangler secret put` three times, for `PUBLIC_URL`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`.
 4. Allow each person:
 

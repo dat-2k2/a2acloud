@@ -71,6 +71,12 @@ export async function handle(req: Request, hub: HubCore, config: Config, from: s
     // Stateless: the hub holds all state, so there is no MCP session to lose. The handler answers clients on the
     // 2026-07-28 protocol and on the older handshake. "sse" sends headers at once, before a long wait ends.
     let ended = false;
+    if (req.headers.get("mcp-method") === "subscriptions/listen") {
+      const stop = new AbortController();
+      const forget = hub.watch(access, () => stop.abort());
+      req.signal.addEventListener("abort", forget, { once: true });
+      req = new Request(req, { signal: AbortSignal.any([req.signal, stop.signal]) });
+    }
     const response = await createMcpHandler(() => {
       // Sending the body can take a while. Access may have ended since.
       if ((ended = hub.ended(access) !== null)) throw new Error("access ended");

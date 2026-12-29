@@ -22,7 +22,7 @@ threads it takes part in.
 - 256 random bits, shown once, stored only as a SHA-256 hash.
 - Replacing, revoking or removing one ends it at once, including waits that are open. `--days` gives it an end date.
 - `replace` ends all keys of an account, also those that the person made on the account page, and signs their browsers out.
-- `list` shows the day each was last used. Remove those nobody uses.
+- `list` shows the day each account was last used, and when the last of its keys ends. The account page shows this for every key. Remove what nobody uses.
 - They start with `a2a_`, so secret scanners can be set to find them.
 - The hub doesn't start with a missing or guessable admin token. Keep that token off the machines where agents run.
 

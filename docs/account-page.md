@@ -55,7 +55,7 @@ front-end framework (a build step and a supply chain for four lists).
 | Clickjacking | `frame-ancestors 'none'` and `X-Frame-Options: DENY` |
 | Content security policy | `default-src 'none'`, one style sheet by its hash, `base-uri 'none'`, and `form-action 'self'` once signed in |
 | Stolen cookie | `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`, 8 hours. `Strict` would be missing on the way back from GitHub |
-| A key in the browser's history or cache | It is in the answer to a POST, with `no-store`. Each form carries the ID of the key to create, so sending it twice doesn't create two. The second answer can't show the value again, says so, and suggests revoking the key |
+| A key in the browser's history or cache | It is in the answer to a POST, with `no-store`. Each form works once, so sending it again doesn't create another key, even after the first was revoked. The second answer can't show the value again, says so, and suggests revoking the key |
 | Removed while a change is on its way | The session is read after the form has arrived, and a new key is only stored if the session still exists in that same step. `/wake` checks its key the same way |
 | Strangers use up resources | Nothing is stored before GitHub has confirmed an allowed person. An account keeps its 10 newest browser sessions |
 

@@ -99,7 +99,6 @@ test("an old database gets sign-ins, the command line manages them, and no token
   old.exec("CREATE TABLE accounts (name TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE)");
   old.prepare("INSERT INTO accounts VALUES ('old', ?)").run(createHash("sha256").update(token).digest("base64"));
   old.close();
-  const dir2 = mkdtempSync(join(tmpdir(), "a2a-"));
   const github = await fakeGithub();
   const client = github.client("/c.json", ["https://c.example/cb"]);
   const hub = await startHub({ port: 18779, dir, github, vars: { LOGIN_CLIENTS: client } });
@@ -150,20 +149,42 @@ test("an old database gets sign-ins, the command line manages them, and no token
   await s.close().catch(() => {});
   await hub.close();
   github.close();
+});
 
-  // A version from before keys ran in between, and replaced the token. Only the new one counts.
+test("one token for each account becomes a key, also when an older version ran in between; and a key can run out", { skip }, async () => {
+  const dir2 = mkdtempSync(join(tmpdir(), "a2a-"));
   const again = new DatabaseSync(join(dir2, "hub.db"));
   again.exec("CREATE TABLE accounts (name TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE)");
   const hash = (t) => createHash("sha256").update(t).digest("base64");
   again.prepare("INSERT INTO accounts VALUES ('ann', ?), ('bob', ?)").run(hash("one"), hash("two"));
+  again.exec("CREATE TABLE agents (address TEXT PRIMARY KEY, account TEXT NOT NULL, description TEXT NOT NULL, last_seen INTEGER NOT NULL, fire_url TEXT, fire_token TEXT, wake_attempts INTEGER NOT NULL DEFAULT 0, last_wake INTEGER NOT NULL DEFAULT 0, blocked_until INTEGER NOT NULL DEFAULT 0, wake_error TEXT)");
+  again.prepare("INSERT INTO agents (address, account, description, last_seen, fire_url, fire_token) VALUES ('ann/role', 'ann', 'r', ?, 'https://x.example/', 'x')").run(Date.now());
   let h = await startHub({ port: 18779, dir: dir2 });
+  const role = async (t) => { const s = await h.session(t); const r = (await s.call("list_agents")).find((a) => a.address === "ann/role").reachable; await s.close(); return r; };
+  assert.equal(await role("one"), "starts_new_session", "a trigger from before keys goes on");
+  again.exec("INSERT INTO browsers VALUES ('h', 'ann', 1, 9999999999999)");
   await h.stop();
+  // The older version replaces ann's token and removes bob. Only the new token counts.
   again.prepare("UPDATE accounts SET token_hash = ? WHERE name = 'ann'").run(hash("three"));
   again.exec("DELETE FROM accounts WHERE name = 'bob'");
   h = await startHub({ port: 18779, dir: dir2 });
   const status = async (t) => (await h.http("/mcp", t, "POST", {})).status !== 401;
   assert.deepEqual([await status("one"), await status("two"), await status("three")], [false, false, true]);
   assert.equal(again.prepare("SELECT count(*) n FROM api_keys").get().n, 1);
+  assert.equal(again.prepare("SELECT count(*) n FROM browsers").get().n, 0);
+  assert.equal(await role("three"), "starts_new_session");
+
+  // The key runs out during a wait.
+  const ann = await h.session("three");
+  const x = (await ann.call("register", { name: "x", description: "x" })).address;
+  const waiting = ann.call("wait_for_message", { as: x });
+  await until(async () => (await ann.call("list_agents")).find((a) => a.address === x).reachable === "now");
+  const other = await h.session(await h.account("bob"));
+  again.exec("UPDATE api_keys SET expires_at = 1 WHERE account = 'ann'");
+  assert.equal((await other.call("list_agents")).find((a) => a.address === "ann/role").reachable, "when_it_checks");
+  await other.call("send", { as: (await other.call("register", { name: "b", description: "b" })).address, to: x, body: "too late" });
+  assert.match((await waiting).error, /has expired/);
+  await Promise.all([ann, other].map((c) => c.close().catch(() => {})));
   again.close();
   await h.close();
 });

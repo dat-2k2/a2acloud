@@ -59,14 +59,14 @@ function show(hub: HubCore, me: Browser, secret: string) {
     <h2>API keys</h2>
     <p class="soft">For scripts and apps that can't sign in. Whoever has a key can read and send your messages.</p>
     ${keys.length ? table(["Name", "Created", "Last used", "Ends"], keys.map((k) => [
-      esc(k.name), k.created_at === null ? "unknown" : time(k.created_at, day(k.created_at)), ago(k.last_used_at),
+      `<bdi>${esc(k.name)}</bdi>`, k.created_at === null ? "unknown" : time(k.created_at, day(k.created_at)), ago(k.last_used_at),
       k.expires_at === null ? "never" : k.expires_at <= Date.now() ? `<span class="bad">ended ${day(k.expires_at)}</span>` : time(k.expires_at, day(k.expires_at)),
       button(secret, "revoke-key", "Revoke", { id: k.id }, "", k.name),
     ])) : "<p>You have no keys.</p>"}
-    <form method="post" action="/account">${hidden({ secret, id: randomHex(16) })}
+    <form method="post" action="/account">${hidden({ secret, form: randomHex(16) })}
       <label>Name of the new key <input name="name" required maxlength="60" autocomplete="off"></label>
       <label>Ends <select name="days"><option value="30">in 30 days</option><option value="90" selected>in 90 days</option><option value="365">in a year</option><option value="">never</option></select></label>
-      <label><button name="action" value="create-key">Create key</button></label></form>
+      <button name="action" value="create-key">Create key</button></form>
     <h2>Connected apps</h2>
     <p class="soft">Each time you connect an app, on any device, it is listed here.</p>
     ${apps.length ? table(["App", "Connected", "Last used"], apps.map((a) => [
@@ -100,16 +100,17 @@ async function change(req: Request, hub: HubCore, me: Browser, secret: string, p
   if (action === "create-key") {
     const name = (p.get("name") ?? "").trim();
     const days = p.get("days") ? Number(p.get("days")) : null;
-    if (!name || name.length > 60 || /\p{Cc}/u.test(name)) throw new Refusal("Give the key a name of up to 60 characters.");
-    if (!/^[0-9a-f]{32}$/.test(id) || (days !== null && !(Number.isInteger(days) && days >= 1 && days <= 3650))) throw new Refusal("Something is wrong with this form. Go back and reload the page.");
-    const r = await hub.createKey(me, { id, name, days });
+    if (!name || name.length > 60 || /\p{C}/u.test(name)) throw new Refusal("Give the key a name of up to 60 characters, without invisible ones.");
+    const once = p.get("form") ?? "";
+    if (!/^[0-9a-f]{32}$/.test(once) || (days !== null && !(Number.isInteger(days) && days >= 1 && days <= 3650))) throw new Refusal("Something is wrong with this form. Go back and reload the page.");
+    const r = await hub.createKey(me, { form: once, name, days });
     if (!r.ok) throw new Refusal(r.error, 409);
     return page(200, "Your new key", `<p>Copy the key <b>${esc(name)}</b> now. It isn't shown again.</p><code class="key">${r.token}</code>
       <p class="soft">Keep it like a password.${days === null ? " It works until you revoke it." : ` It works until ${day(Date.now() + days * DAY)}.`}</p>${BACK}`, [], true);
   }
   if (action === "revoke-key") {
     const key = hub.listKeys(me.account).find((k) => k.id === id) ?? gone();
-    if (!sure) return ask("Revoke this key?", `<p>Whatever uses <b>${esc(key.name)}</b> is cut off at once, also while it waits for a message. Triggers that were set with this key end too. This can't be undone.</p>`, "Revoke key");
+    if (!sure) return ask("Revoke this key?", `<p>Whatever uses <b><bdi>${esc(key.name)}</bdi></b> is cut off at once, also while it waits for a message. Triggers that were set with this key end too. This can't be undone.</p>`, "Revoke key");
     hub.revokeKey(me.account, id);
     return redirect("/account");
   }
@@ -124,7 +125,7 @@ async function change(req: Request, hub: HubCore, me: Browser, secret: string, p
     if (!sure) return ask("Remove this session?", `<p><b>${esc(id)}</b> can't be written to any more, and stops waiting for messages.</p>
       <ul><li>Messages it hasn't read yet are never delivered.</li>
       <li>Its conversations stay for the others in them, and for your other sessions, until the messages are 30 days old.</li>
-      ${session.reachable === "starts_new_session" ? "<li>The trigger that starts new sessions for it is deleted.</li>" : ""}
+      ${session.has_trigger ? "<li>The trigger that starts new sessions for it is deleted. To have it again, somebody has to set it up again.</li>" : ""}
       <li>The session itself isn't stopped. While its app is connected or its key works, it can register a new address.</li></ul>`, "Remove session");
     hub.removeSession(me.account, id);
     return redirect("/account");
@@ -138,7 +139,7 @@ async function change(req: Request, hub: HubCore, me: Browser, secret: string, p
     const keys = hub.listKeys(me.account);
     if (!sure) return ask("Sign out everywhere?", `<p>This page is signed out in every browser, and all ${hub.listApps(me.account).length} connected apps are cut off at once.</p>
       ${keys.length ? `<p>Your API keys keep working unless you revoke them too. Do that if you don't know every one of these:</p>
-      <ul>${keys.map((k) => `<li>${esc(k.name)}, ${k.created_at === null ? "unknown date" : `created ${exact(k.created_at)}`}</li>`).join("")}</ul>` : ""}
+      <ul>${keys.map((k) => `<li><bdi>${esc(k.name)}</bdi>, ${k.created_at === null ? "unknown date" : `created ${exact(k.created_at)}`}</li>`).join("")}</ul>` : ""}
       <p class="soft">You stay signed in at GitHub. On a shared computer, sign out there too.</p>`, "Sign out everywhere",
       keys.length ? `<p><label><input type="checkbox" name="keys" value="yes"> Revoke all my API keys too</label></p>` : "");
     hub.signOutEverywhere(me.account, p.get("keys") === "yes");

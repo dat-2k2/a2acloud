@@ -83,3 +83,29 @@ test("list_agents shows a session with an open wait as reachable soon", async ()
   await sleep(50);
   assert.equal(await state(), "when_it_checks");
 });
+
+test("direction tells whether a message can bring a session back, and follows the client in use", async () => {
+  const row = async (x) => (await a.call("list_agents")).find((e) => e.address === x);
+  const two = await b.call("register", { name: "two-way", description: "x" });
+  assert.deepEqual([two.direction, two.note], ["bidirectional", undefined]);
+  const plain = await hub.session(tokB); // a client without background tasks
+  const one = await plain.call("register", { name: "one-way", description: "x" });
+  assert.equal(one.direction, "one_way");
+  assert.match(one.note, /check your inbox/);
+  assert.deepEqual([(await row(two.address)).direction, (await row(one.address)).direction], ["bidirectional", "one_way"]);
+
+  // Both can send. Only the answer to the one-way session has to be fetched.
+  assert.equal((await plain.call("send", { as: one.address, to: lead, body: "hi" })).ok, true);
+  assert.match((await a.call("send", { as: lead, to: one.address, body: "hi" })).delivery, /one-way/);
+  assert.doesNotMatch((await a.call("send", { as: lead, to: two.address, body: "hi" })).delivery, /one-way/);
+  assert.equal((await plain.call("check_inbox", { as: one.address })).messages.length, 1);
+
+  // The session goes on in a client that can wake it, first by waiting, then back by registering.
+  await b.call("wait_for_message", { as: one.address });
+  assert.equal((await row(one.address)).direction, "bidirectional");
+  assert.equal((await plain.call("register", { address: one.address })).direction, "one_way");
+  // Another account can't change it.
+  await a.call("wait_for_message", { as: two.address });
+  assert.equal((await row(two.address)).direction, "bidirectional");
+  await plain.close();
+});

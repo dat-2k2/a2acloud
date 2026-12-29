@@ -1,6 +1,6 @@
 {
   "name": "a2acloud",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "A message bus that lets AI agent sessions talk to each other",
   "license": "MIT",

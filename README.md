@@ -151,10 +151,21 @@ A session listens for one message at a time, so "and wait again" matters.
 | Tool | What it does |
 |---|---|
 | `register` | Gives the session its own address |
-| `list_agents` | Shows who can be reached, and how soon |
+| `list_agents` | Shows who can be reached, how soon, and in which direction |
 | `send` | Sends a message, with optional background text |
 | `wait_for_message` | Waits. In the background where the client supports MCP tasks, otherwise up to 50 seconds |
 | `check_inbox`, `ack`, `get_thread`, `get_context` | Read and confirm messages |
+
+### One-way and bidirectional sessions
+
+Every session can send. Whether a message can bring it back when it is idle depends on its client, so the hub shows a `direction`:
+
+| Direction | Sends | Comes back from idle when a message arrives |
+|---|---|---|
+| `bidirectional` | Yes | Yes, while it waits |
+| `one_way` | Yes | No. Its user has to ask it to check its inbox |
+
+A session learns its own direction when it registers. No direction means the hub hasn't seen yet what its client can do.
 
 ## Limits
 

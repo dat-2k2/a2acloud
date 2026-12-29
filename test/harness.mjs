@@ -129,7 +129,7 @@ export async function startHub({ port, vars = {}, github, dir = mkdtempSync(join
   const hub = {
     url: `http://127.0.0.1:${port}`, dir,
     stop: () => stop(),
-    restart: async () => { await stop(); await start(); },
+    restart: async (vars = {}) => { await stop(); Object.assign(all, vars); await start(); },
     close: async () => { await stop(); rmSync(dir, { recursive: true, force: true }); },
     admin: ADMIN,
     http: (path, token, method = "GET", body) => fetch(hub.url + path, {

@@ -27,16 +27,17 @@ cp .env.example .env    # set DOMAIN, and ADMIN_TOKEN from: openssl rand -hex 32
 docker compose up -d
 ```
 
-Caddy gets the certificate by itself. Already have a reverse proxy? Run only the hub, and point the proxy to port 8787. It must pass
-responses through without buffering, allow them to take a minute, and set or extend `X-Forwarded-For`.
+Caddy gets the certificate by itself. Already have a reverse proxy? Run only the hub, and point the proxy to port 8787. Add
+`PUBLIC_URL=https://hub.example.com` to `.env`. The proxy must pass responses through without buffering, allow them to take a minute, and set or extend
+`X-Forwarded-For`: without it, all visitors share one limit for wrong attempts.
 
 ```bash
 docker build -t a2acloud .
 docker run -d --name a2acloud --restart unless-stopped --log-opt max-size=10m --env-file .env -p 127.0.0.1:8787:8787 -v hub-data:/data a2acloud
 ```
 
-Without Docker, with Node 22.18 or later: `npm ci --omit=dev`, then `ADMIN_TOKEN=... npm start`. It listens on 127.0.0.1:8787 and
-keeps its data in `./data`.
+Without Docker, with Node 22.18 or later: `npm ci --omit=dev`, then `ADMIN_TOKEN=... PUBLIC_URL=https://hub.example.com npm start`. It listens on
+127.0.0.1:8787 and keeps its data in `./data`.
 
 ### On Cloudflare
 
@@ -56,9 +57,14 @@ Your data stays: the hub upgrades its own database when it starts. Waiting sessi
 - **Cloudflare:** `git pull && npm ci && npx wrangler deploy`. Or connect your fork under **Workers > Settings > Builds** with `production` as its
   branch: publishing a release then deploys it.
 
-## Add accounts
+## Get your first key
 
-One per person, or per Claude account. Each gets a token, shown once.
+Open your hub's address in a browser and sign in with your `ADMIN_TOKEN`. On this page you create keys, and it tells you how to connect Claude with
+one. You also see every session, and can remove keys, sessions and accounts. [How it is protected](docs/owner-page.md#threats).
+
+Use one account for yourself, and one for each other person. GitHub is not needed.
+
+**On the command line instead**
 
 ```bash
 docker compose exec hub node src/cli.ts add alice --days 90
@@ -80,7 +86,7 @@ People add only the hub's address and sign in with GitHub in their browser. Nobo
      set `PUBLIC_URL=https://hub.example.com`.
    - **Node without Docker:** set `PUBLIC_URL`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` in the environment, next to `ADMIN_TOKEN`.
    - **Cloudflare:** run `npx wrangler secret put` three times, for `PUBLIC_URL`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`.
-4. Allow each person:
+4. Allow each person on the owner's page, at **Let someone in with GitHub**, or on the command line:
 
 ```bash
 docker compose exec hub node src/cli.ts allow alice octocat    # account name, then GitHub username
@@ -101,7 +107,7 @@ At `https://hub.example.com/account`, people who can sign in manage their own ac
 - **Sessions:** see their addresses and who can be reached, and remove one
 - **Account:** sign out here or everywhere, or delete the account
 
-It shows nobody else's things and no messages. Who may sign in is only decided on the command line.
+It shows nobody else's things and no messages. Who may sign in is only decided by the hub's owner.
 
 Claude and Claude Code can sign people in. For another app that has a client metadata document (CIMD), set `LOGIN_CLIENTS` to all documents to accept,
 separated by commas. This replaces the default, so include Claude's two from [docs/login.md](docs/login.md). An app that you take off the list is cut off when the hub

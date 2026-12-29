@@ -150,6 +150,7 @@ export class HubCore {
       CREATE TABLE IF NOT EXISTS used_forms (id TEXT PRIMARY KEY, until INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS keys_by_account ON api_keys (account);
       CREATE TABLE IF NOT EXISTS browsers (hash TEXT PRIMARY KEY, account TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS owners (hash TEXT PRIMARY KEY, admin TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS agents (
         address TEXT PRIMARY KEY, account TEXT NOT NULL, description TEXT NOT NULL, last_seen INTEGER NOT NULL,
         fire_url TEXT, fire_token TEXT, fire_key TEXT, wake_attempts INTEGER NOT NULL DEFAULT 0,
@@ -321,16 +322,19 @@ export class HubCore {
   listKeys(account: string): ApiKey[] {
     return this.sql.exec<ApiKey>("SELECT id, name, created_at, expires_at, last_used_at FROM api_keys WHERE account = ? ORDER BY created_at DESC, rowid DESC", account).toArray();
   }
-  /** Each form works once, also after its key was revoked: browsers can send one again. */
   async createKey(by: Browser, p: { form: string; name: string; days: number | null }): Promise<Result<{ token: string }>> {
-    const { token, hash } = await newKey();
-    const now = Date.now();
+    const key = await newKey();
     if (!this.browserByHash(by.hash)) return fail("You were signed out.");
-    if (this.listKeys(by.account).length >= LIMITS.keysPerAccount) return fail(`An account can have ${LIMITS.keysPerAccount} keys. Revoke one first.`);
+    return this.storeKey(key, { ...p, account: by.account, own: 1 });
+  }
+  /** Each form works once, also after its key was revoked: browsers can send one again. */
+  private storeKey({ token, hash }: { token: string; hash: string }, p: { form: string; account: string; name: string; days: number | null; own: 0 | 1 }): Result<{ token: string }> {
+    const now = Date.now();
+    if (this.listKeys(p.account).length >= LIMITS.keysPerAccount) return fail(`An account can have ${LIMITS.keysPerAccount} keys. Revoke one first.`);
     this.sql.exec("DELETE FROM used_forms WHERE until <= ?", now);
     if (!this.sql.exec("INSERT OR IGNORE INTO used_forms VALUES (?, ?) RETURNING id", p.form, now + this.browserTtlMs).toArray().length)
       return fail("This key was created already, and its value was shown then. If you don't have it, revoke the key and create another one.");
-    this.sql.exec("INSERT INTO api_keys VALUES (?, ?, ?, ?, ?, ?, NULL, 1)", randomHex(16), by.account, p.name, hash, now, p.days === null ? null : now + p.days * 24 * 3_600_000);
+    this.sql.exec("INSERT INTO api_keys VALUES (?, ?, ?, ?, ?, ?, NULL, ?)", randomHex(16), p.account, p.name, hash, now, p.days === null ? null : now + p.days * 24 * 3_600_000, p.own);
     return { ok: true, token };
   }
   revokeKey(account: string, id: string): boolean {
@@ -383,6 +387,39 @@ export class HubCore {
       if (keys) for (const { id } of this.listKeys(account)) this.dropKey(id);
     });
     this.recheckWaiters(account);
+  }
+
+  // ---- the owner's page ---------------------------------------------------
+
+  /** "admin" stands for the admin token that opened the session. With another token, the session is over. */
+  async startOwner(admin: string, hours: number): Promise<string> {
+    const { token, hash } = await newToken("a2w_");
+    const now = Date.now();
+    this.sql.exec("DELETE FROM owners WHERE expires_at <= ? OR admin <> ? OR hash IN (SELECT hash FROM owners ORDER BY created_at DESC LIMIT -1 OFFSET ?)", now, admin, LIMITS.browsersPerAccount - 1);
+    this.sql.exec("INSERT INTO owners VALUES (?, ?, ?, ?)", hash, admin, now, now + hours * 3_600_000);
+    return token;
+  }
+  /** The hash of the session, or null. */
+  async owner(token: string, admin: string): Promise<string | null> {
+    const hash = await sha256(token);
+    this.sql.exec("DELETE FROM owners WHERE admin <> ?", admin); // so that going back to an old token doesn't bring them back
+    return this.isOwner({ hash, admin }) ? hash : null;
+  }
+  private isOwner(o: { hash: string; admin: string }): boolean {
+    return this.count("SELECT count(*) n FROM owners WHERE hash = ? AND admin = ? AND expires_at > ?", o.hash, o.admin, Date.now()) > 0;
+  }
+  async endOwner(token: string) {
+    this.sql.exec("DELETE FROM owners WHERE hash = ?", await sha256(token));
+  }
+  /** Creates the account too, if it is new. */
+  async createKeyAsOwner(by: { hash: string; admin: string }, p: { form: string; account: string; name: string; days: number | null }): Promise<Result<{ token: string }>> {
+    const key = await newKey();
+    if (!this.isOwner(by)) return fail("You were signed out.");
+    return this.host.transaction(() => {
+      const r = this.storeKey(key, { ...p, own: 0 });
+      if (r.ok) this.addAccount(p.account);
+      return r;
+    });
   }
 
   // ---- signing in ---------------------------------------------------------

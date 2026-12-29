@@ -6,8 +6,9 @@ import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as WebStream } from "node:stream/web";
-import { handle, weakAdminToken } from "./http.ts";
+import { handle } from "./http.ts";
 import { loginProblem } from "./login.ts";
+import { weakAdminToken } from "./owner.ts";
 import { type Config, type Host, HubCore, type SqlValue } from "./hub.ts";
 
 const env = process.env as Config & { PORT?: string; HOST?: string; DATA_DIR?: string };
@@ -89,7 +90,10 @@ const server = createServer(async (req, res) => {
     const body = req.method === "GET" ? undefined : (Readable.toWeb(req) as unknown as ReadableStream);
     // Behind a proxy, the last address in this header is the one the proxy saw.
     const from = req.headers["x-forwarded-for"]?.toString().split(",").at(-1)!.trim() ?? req.socket.remoteAddress ?? "";
-    const response = await handle(new Request(`http://hub${req.url}`, { method: req.method, headers, body, signal: gone.signal, duplex: "half" } as RequestInit), hub, env, from);
+    // The address the browser used, as far as it is known. Only the owner's page depends on it.
+    const base = URL.parse(`${req.headers["x-forwarded-proto"] === "https" ? "https" : "http"}://${req.headers.host}`);
+    const address = base && base.href === `${base.origin}/` ? base.origin : "http://hub";
+    const response = await handle(new Request(address + req.url, { method: req.method, headers, body, signal: gone.signal, duplex: "half" } as RequestInit), hub, env, from);
     // An unread rest of the body ends with the connection.
     const cookies = response.headers.getSetCookie();
     res.writeHead(response.status, { ...Object.fromEntries(response.headers), ...(cookies.length ? { "set-cookie": cookies } : {}), ...(response.status >= 400 ? { connection: "close" } : {}) });

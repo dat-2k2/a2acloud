@@ -3,8 +3,10 @@ import { z } from "zod";
 import { sha256 } from "./crypto.ts";
 import type { Config, HubCore } from "./hub.ts";
 import { handleAccount } from "./account.ts";
-import { challenge, handleLogin, limited, loginSettings } from "./login.ts";
+import { challenge, handleLogin, loginSettings } from "./login.ts";
 import { buildServer, text } from "./mcp.ts";
+import { handleOwner, weakAdminToken } from "./owner.ts";
+import { limited } from "./pages.ts";
 
 const Name = z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/);
 const Wake = z.object({ role: Name, description: text(300).optional(), url: z.url().nullable(), token: z.string().min(1).nullable() })
@@ -21,14 +23,13 @@ async function readJson(req: Request): Promise<unknown> {
 
 const json = (data: unknown, status = 200) => Response.json(data, { status });
 
-/** The admin token can create accounts, so a guessable one opens the hub to anybody. */
-export const weakAdminToken = (token: string | undefined) => !token || token.length < 32 || new Set(token).size < 10;
-
 /** Answers every request, wherever the hub runs. "from" is the network address it came from. */
 export async function handle(req: Request, hub: HubCore, config: Config, from: string): Promise<Response> {
   const url = new URL(req.url);
   if (url.pathname === "/health") return json({ ok: true });
   const login = loginSettings(config);
+  const owner = await handleOwner(req, url, hub, config, login, from);
+  if (owner) return owner;
   if (login) {
     const answer = await handleLogin(req, url, hub, login, from) ?? await handleAccount(req, url, hub, login);
     if (answer) return answer;
@@ -39,7 +40,7 @@ export async function handle(req: Request, hub: HubCore, config: Config, from: s
   if (!token) return refuse("missing bearer token", false);
 
   // Comparing hashes keeps the comparison time independent of the secret.
-  if (url.pathname.startsWith("/admin/") && (weakAdminToken(config.ADMIN_TOKEN) || (await sha256(token)) !== (await sha256(config.ADMIN_TOKEN!)))) return json({ error: "forbidden" }, 403);
+  if (url.pathname.startsWith("/admin/") && (weakAdminToken(config.ADMIN_TOKEN) || (await sha256(token)) !== (await sha256(config.ADMIN_TOKEN!.trim())))) return json({ error: "forbidden" }, 403);
   if (url.pathname === "/admin/accounts") {
     if (req.method === "GET") return json(hub.listAccounts());
     const p = Account.safeParse(await readJson(req));

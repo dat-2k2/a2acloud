@@ -1,11 +1,10 @@
 // The page where someone manages their own access. No JavaScript: a GET shows, a POST changes. The reasons are in docs/account-page.md.
 import { hmac, randomHex } from "./crypto.ts";
 import type { Browser, HubCore } from "./hub.ts";
-import { checkFormSecret, cookies, esc, form, formSecret, page, redirect, Refusal, refused, type Settings, toGithub } from "./login.ts";
+import { type Settings, toGithub } from "./login.ts";
+import { ago, button, checkFormSecret, cookies, day, DAY, esc, exact, form, front, hidden, page, REACHABLE, redirect, Refusal, refused, table, time } from "./pages.ts";
 
 export async function handleAccount(req: Request, url: URL, hub: HubCore, s: Settings): Promise<Response | undefined> {
-  // The page is also the hub's front door.
-  if (url.pathname === "/" && req.method === "GET") return redirect("/account");
   if (url.pathname !== "/account" || (req.method !== "GET" && req.method !== "POST")) return;
   try {
     const p = req.method === "POST" ? await form(req) : null;
@@ -13,7 +12,7 @@ export async function handleAccount(req: Request, url: URL, hub: HubCore, s: Set
     const token = cookies(s).get(req, "session") ?? "";
     const me = await hub.browser(token);
     if (!me) {
-      if (p?.get("action") !== "sign-in") return signIn(req, s, req.method === "POST" ? 403 : 200);
+      if (p?.get("action") !== "sign-in") return front(req, s, true, req.method === "POST" ? 403 : 200);
       checkFormSecret(req, p, s);
       return (await toGithub(req, null, s))!;
     }
@@ -23,35 +22,10 @@ export async function handleAccount(req: Request, url: URL, hub: HubCore, s: Set
     if (p?.get("action") === "sign-in") return redirect("/account");
     if (p?.get("secret") !== secret) throw new Refusal("This page has expired. Go back, reload it and try again.", 403);
     return await change(req, hub, me, secret, p, s);
-  } catch (e) { return refused(e); }
-}
-
-function signIn(req: Request, s: Settings, status: number) {
-  const { field, cookie } = formSecret(req, s);
-  return page(status, "a2acloud", `<p>Lets AI agent sessions send each other messages, across accounts and machines.</p>
-    <p>Sign in to manage your API keys, connected apps and sessions.</p>
-    <form method="post" action="/account">${field}<button class="main" name="action" value="sign-in">Sign in with GitHub</button></form>`, [cookie]);
+  } catch (e) { return refused(e, [], "/account"); }
 }
 
 // ---- what it shows ----------------------------------------------------------
-
-const DAY = 24 * 3_600_000;
-const day = (t: number) => new Date(t).toISOString().slice(0, 10);
-const exact = (t: number) => `${day(t)} ${new Date(t).toISOString().slice(11, 16)} UTC`;
-const time = (t: number, words: string) => `<time datetime="${new Date(t).toISOString()}">${words}</time>`;
-function ago(t: number | null): string {
-  if (t === null) return "never";
-  const min = Math.floor((Date.now() - t) / 60_000);
-  return time(t, min < 60 ? "within the hour" : min < 1440 ? `${Math.floor(min / 60)} h ago` : day(t));
-}
-const table = (head: string[], rows: string[][]) => `<table role="table"><thead role="rowgroup"><tr role="row">${head.map((h) => `<th role="columnheader" scope="col">${h}</th>`).join("")}<th role="columnheader"><span class="soft">Action</span></th></tr></thead>
-  <tbody role="rowgroup">${rows.map((r) => `<tr role="row">${r.map((c, i) => `<td role="cell"${head[i] ? ` data-l="${head[i]}"` : ""}>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
-/** A form with one button. */
-const button = (secret: string, action: string, label: string, more: Record<string, string> = {}, kind = "", about = "") => `<form method="post" action="/account">${hidden({ secret, ...more })}
-  <button name="action" value="${action}"${kind && ` class="${kind}"`}${about && ` aria-label="${label} ${esc(about)}"`}>${label}</button></form>`;
-const hidden = (fields: Record<string, string>) => Object.entries(fields).map(([k, v]) => `<input type="hidden" name="${k}" value="${esc(v)}">`).join("");
-
-const REACHABLE = { now: "now", soon: "within 30 s", starts_new_session: "starts a new session", when_it_checks: "when it checks" };
 
 function show(hub: HubCore, me: Browser, secret: string) {
   const keys = hub.listKeys(me.account);
@@ -64,7 +38,7 @@ function show(hub: HubCore, me: Browser, secret: string) {
     ${keys.length ? table(["Name", "Created", "Last used", "Ends"], keys.map((k) => [
       `<bdi>${esc(k.name)}</bdi>`, k.created_at === null ? "unknown" : time(k.created_at, day(k.created_at)), ago(k.last_used_at),
       k.expires_at === null ? "never" : k.expires_at <= Date.now() ? `<span class="bad">ended ${day(k.expires_at)}</span>` : time(k.expires_at, day(k.expires_at)),
-      button(secret, "revoke-key", "Revoke", { id: k.id }, "", k.name),
+      button("/account", secret, "revoke-key", "Revoke", { id: k.id }, "", k.name),
     ])) : "<p>You have no keys.</p>"}
     <form method="post" action="/account">${hidden({ secret, form: randomHex(16) })}
       <label>Name of the new key <input name="name" required maxlength="60" autocomplete="off"></label>
@@ -74,17 +48,17 @@ function show(hub: HubCore, me: Browser, secret: string) {
     <p class="soft">Each time you connect an app, on any device, it is listed here.</p>
     ${apps.length ? table(["App", "Connected", "Last used"], apps.map((a) => [
       `${esc(a.client_name)} <span class="soft">${esc(new URL(a.client_id).host)}</span>`, time(a.created_at, exact(a.created_at)), ago(a.used_at),
-      button(secret, "disconnect-app", "Disconnect", { id: a.id }, "", `${a.client_name}, connected ${exact(a.created_at)}`),
+      button("/account", secret, "disconnect-app", "Disconnect", { id: a.id }, "", `${a.client_name}, connected ${exact(a.created_at)}`),
     ])) : "<p>No app is connected.</p>"}
     <h2>Sessions</h2>
     <p class="soft">The addresses that others can write to. Names and descriptions come from the sessions themselves.</p>
     ${sessions.length ? table(["Address", "Description", "Client", "Last seen", "Reachable"], sessions.map((a) => [
       esc(a.address), `<bdi>${esc(a.description)}</bdi>`, `<bdi>${esc(a.client ?? "unknown")}</bdi>`, ago(Date.parse(a.last_seen)), REACHABLE[a.reachable],
-      button(secret, "remove-session", "Remove", { id: a.address }, "", a.address),
+      button("/account", secret, "remove-session", "Remove", { id: a.address }, "", a.address),
     ])) : "<p>You have no sessions.</p>"}
     <h2>Account</h2>
     <p>GitHub user <b>${esc(me.github_login)}</b>, number ${me.github_id}.</p>
-    <div class="row">${button(secret, "sign-out", "Sign out here")}${button(secret, "sign-out-everywhere", "Sign out everywhere")}${button(secret, "delete-account", "Delete account", {}, "danger")}</div>`, [], true);
+    <div class="row">${button("/account", secret, "sign-out", "Sign out here")}${button("/account", secret, "sign-out-everywhere", "Sign out everywhere")}${button("/account", secret, "delete-account", "Delete account", {}, "danger")}</div>`, [], true);
 }
 
 // ---- what it changes --------------------------------------------------------

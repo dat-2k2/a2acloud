@@ -50,7 +50,7 @@ function waitStore(hub: HubCore, account: string): TaskStore {
 export function buildServer(hub: HubCore, access: Access): McpServer {
   const { account } = access;
   const tasks = new TasksExtension(waitStore(hub, account), { principal: () => account });
-  const server = new McpServer({ name: "a2acloud", version: "0.3.0" }, { instructions: INSTRUCTIONS, extensions: [tasks] });
+  const server = new McpServer({ name: "a2acloud", version: "0.4.0" }, { instructions: INSTRUCTIONS, extensions: [tasks] });
   const reply = (r: unknown) => ({
     content: [{ type: "text" as const, text: JSON.stringify(r, null, 1) }],
     isError: (r as { ok?: boolean }).ok === false,

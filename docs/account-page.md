@@ -1,7 +1,7 @@
 # The account page
 
 `https://<hub>/account`. Someone signs in with GitHub and manages their own access: API keys, connected apps, sessions and the account itself. It exists
-only when [signing in](login.md) is set up. Who may sign in is still decided on the command line. There is no admin area, and the page shows no messages.
+only when [signing in](login.md) is set up. Who may sign in is decided by the hub's owner, on the [owner's page](owner-page.md) or the command line. The page shows no messages.
 
 ## What it does
 

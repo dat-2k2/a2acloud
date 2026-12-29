@@ -1,7 +1,7 @@
 // The account page, and the attacks listed in docs/account-page.md.
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { browser, fakeGithub, sleep, startHub, until } from "./harness.mjs";
+import { browser, fakeGithub, sha, sleep, startHub, until } from "./harness.mjs";
 
 let github, hub, client;
 before(async () => {
@@ -27,6 +27,17 @@ async function visit(id, login) {
 }
 const ann = () => visit(1, "ann-gh");
 const ben = () => visit(2, "ben-gh");
+/** Connects the test app for whoever is signed in at GitHub. */
+async function connect(id, login) {
+  github.user = { id, login };
+  const b = browser(hub);
+  const q = { response_type: "code", client_id: client, redirect_uri: "https://app.example/cb", code_challenge: sha("v"), code_challenge_method: "S256" };
+  const away = await b.post("/oauth/authorize", { ...b.fields((await b.go("/oauth/authorize?" + new URLSearchParams(q))).html), decision: "allow" });
+  const back = await b.go((await fetch(away.to, { redirect: "manual" })).headers.get("location"));
+  assert.equal(b.jar.get("a2a-session"), undefined, "an app's sign-in doesn't open the page");
+  const code = new URL(back.to).searchParams.get("code");
+  return (await fetch(hub.url + "/oauth/token", { method: "POST", body: new URLSearchParams({ grant_type: "authorization_code", client_id: client, code, redirect_uri: q.redirect_uri, code_verifier: "v" }) })).json();
+}
 let n = 0;
 const newId = () => (++n).toString(16).padStart(32, "0");
 const create = async (b, name = "ci", days = "30") => {
@@ -138,6 +149,31 @@ test("one person can't reach another's keys by changing an ID", async () => {
   assert.equal(await works(key), true);
 });
 
+test("connected apps are listed, and disconnecting one ends it and its waits at once", async () => {
+  const [one, two] = [await connect(1, "ann-gh"), await connect(1, "ann-gh")];
+  const s = await hub.session(two.access_token);
+  const address = (await s.call("register", { name: "app", description: "x" })).address;
+  const waiting = s.call("wait_for_message", { as: address });
+  await until(async () => (await s.call("list_agents")).find((a) => a.address === address).reachable === "now");
+  const b = await ann();
+  const { html } = await b.go("/account");
+  assert.equal(html.match(/Test &#60;App&#62; <span/g).length, 2);
+  const ids = [...html.matchAll(/name="id" value="([^"]+)">\s*<button name="action" value="disconnect-app"/g)].map((m) => m[1]);
+  assert.equal(ids.length, 2);
+  for (const sure of ["", "yes"]) assert.equal((await (await ben()).act({ action: "disconnect-app", id: ids[0], sure })).status, 404);
+  assert.match((await b.act({ action: "disconnect-app", id: ids[0] })).html, /Disconnect this app\?/);
+  assert.deepEqual([await works(one.access_token), await works(two.access_token)], [true, true]);
+  for (const id of ids) {
+    assert.equal((await b.act({ action: "disconnect-app", id, sure: "yes" })).to, "/account");
+    if (id === ids[0]) assert.equal([one, two].length - (await Promise.all([one, two].map((t) => works(t.access_token)))).filter(Boolean).length, 1, "only this one");
+  }
+  assert.match((await waiting).error, /ended/);
+  const again = await fetch(hub.url + "/oauth/token", { method: "POST", body: new URLSearchParams({ grant_type: "refresh_token", client_id: client, refresh_token: two.refresh_token }) });
+  assert.equal(again.status, 400);
+  assert.match((await b.go("/account")).html, /No app is connected/);
+  await s.close().catch(() => {});
+});
+
 test("another site can't change anything, and a GET doesn't either", async () => {
   const b = await ann();
   const { key } = await create(b, "csrf");
@@ -155,7 +191,7 @@ test("another site can't change anything, and a GET doesn't either", async () =>
 test("a key or an access token doesn't open the page", async () => {
   const b = await ann();
   const { key } = await create(b, "stolen");
-  for (const init of [{ headers: { authorization: `Bearer ${key}` } }, { headers: { cookie: `a2a-session=${key}` } }])
+  for (const init of [{ headers: { authorization: `Bearer ${key}` } }, { headers: { cookie: `a2a-session=${key}` } }, { headers: { cookie: `a2a-session=${(await connect(1, "ann-gh")).access_token}` } }])
     assert.ok((await (await fetch(hub.url + "/account", init)).text()).includes("Sign in with GitHub"));
   const cookie = b.jar.get("a2a-session");
   assert.equal(await works(cookie), false, "and the page's cookie doesn't open the tools");

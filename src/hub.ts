@@ -76,9 +76,9 @@ export type ApiKey = { id: string; name: string; created_at: number | null; expi
  * "previous" is the refresh token before the current one; see refresh().
  */
 type SignIn = {
-  id: string; account: string; client_id: string; redirect_uri: string; challenge: string; code_hash: string;
+  id: string; account: string; client_id: string; client_name: string; redirect_uri: string; challenge: string; code_hash: string;
   refresh_hash: string | null; previous_hash: string | null; next_key: string | null; generation: number;
-  rotated_at: number; confirmed: 0 | 1; used_at: number; expires_at: number;
+  rotated_at: number; confirmed: 0 | 1; created_at: number; used_at: number; expires_at: number;
 };
 export type Tokens = { access_token: string; refresh_token: string; expires_in: number };
 
@@ -134,9 +134,11 @@ export class HubCore {
       CREATE TABLE IF NOT EXISTS accounts (name TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
         created_at INTEGER, expires_at INTEGER, last_used_at INTEGER, github_id INTEGER, github_login TEXT);
       CREATE TABLE IF NOT EXISTS sign_ins (
-        id TEXT PRIMARY KEY, account TEXT NOT NULL, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL,
+        id TEXT PRIMARY KEY, account TEXT NOT NULL, client_id TEXT NOT NULL, client_name TEXT NOT NULL,
+        redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL,
         code_hash TEXT NOT NULL UNIQUE, refresh_hash TEXT, previous_hash TEXT, next_key TEXT, generation INTEGER NOT NULL DEFAULT 0,
-        rotated_at INTEGER NOT NULL DEFAULT 0, confirmed INTEGER NOT NULL DEFAULT 0, used_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+        rotated_at INTEGER NOT NULL DEFAULT 0, confirmed INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, used_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS by_account ON sign_ins (account);
       CREATE TABLE IF NOT EXISTS access_tokens (hash TEXT PRIMARY KEY, sign_in TEXT NOT NULL, generation INTEGER NOT NULL, expires_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS by_sign_in ON access_tokens (sign_in);
@@ -162,7 +164,7 @@ export class HubCore {
       CREATE INDEX IF NOT EXISTS by_thread ON messages (thread_id, id);
     `);
     // Databases created by earlier versions lack these columns.
-    for (const [table, columns] of Object.entries({ agents: ["client TEXT", "session_ref TEXT", "fire_key TEXT"], accounts: ["created_at INTEGER", "expires_at INTEGER", "last_used_at INTEGER", "github_id INTEGER", "github_login TEXT"] })) {
+    for (const [table, columns] of Object.entries({ agents: ["client TEXT", "session_ref TEXT", "fire_key TEXT"], sign_ins: ["client_name TEXT NOT NULL DEFAULT 'unknown'", "created_at INTEGER NOT NULL DEFAULT 0"], accounts: ["created_at INTEGER", "expires_at INTEGER", "last_used_at INTEGER", "github_id INTEGER", "github_login TEXT"] })) {
       const known = this.sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().map((c) => c.name);
       for (const c of columns) if (!known.includes(c.split(" ")[0])) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${c}`);
     }
@@ -323,6 +325,18 @@ export class HubCore {
     this.sql.exec("UPDATE agents SET fire_url = NULL, fire_token = NULL, fire_key = NULL, wake_error = NULL WHERE fire_key = ?", id);
   }
 
+  /** The clients that signed in, each with its own access. */
+  listApps(account: string): { id: string; client_name: string; client_id: string; created_at: number; used_at: number }[] {
+    return this.sql.exec<{ id: string; client_name: string; client_id: string; created_at: number; used_at: number }>(
+      `SELECT id, client_name, client_id, created_at, used_at FROM sign_ins WHERE account = ? AND refresh_hash IS NOT NULL AND expires_at > ?
+       ORDER BY used_at DESC`, account, Date.now()).toArray();
+  }
+  disconnectApp(account: string, id: string): boolean {
+    if (this.signIn(id)?.account !== account) return false;
+    this.dropSignIn(id);
+    return true;
+  }
+
   // ---- signing in ---------------------------------------------------------
 
   /** Lets a GitHub user sign in as this account, which is created if needed. A linked account has to be disallowed first. */
@@ -353,7 +367,7 @@ export class HubCore {
   }
 
   /** The one-time code for a client, or null if this GitHub user is not allowed here. */
-  async startSignIn(github: { id: number; login: string }, p: { client_id: string; redirect_uri: string; challenge: string }): Promise<string | null> {
+  async startSignIn(github: { id: number; login: string }, p: { client_id: string; name: string; redirect_uri: string; challenge: string }): Promise<string | null> {
     const code = "a2c_" + randomHex(32);
     const hash = await sha256(code);
     // From here on nothing can come in between, also not the admin.
@@ -363,8 +377,8 @@ export class HubCore {
     this.dropOldSignIns();
     const surplus = this.sql.exec<{ id: string }>("SELECT id FROM sign_ins WHERE account = ? ORDER BY used_at DESC LIMIT -1 OFFSET ?", account, LIMITS.signInsPerAccount - 1).toArray();
     for (const { id } of surplus) this.dropSignIn(id);
-    this.sql.exec("INSERT INTO sign_ins (id, account, client_id, redirect_uri, challenge, code_hash, used_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      randomHex(16), account, p.client_id, p.redirect_uri, p.challenge, hash, now, now + this.codeTtlMs);
+    this.sql.exec("INSERT INTO sign_ins (id, account, client_id, client_name, redirect_uri, challenge, code_hash, created_at, used_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      randomHex(16), account, p.client_id, p.name, p.redirect_uri, p.challenge, hash, now, now, now + this.codeTtlMs);
     return code;
   }
 

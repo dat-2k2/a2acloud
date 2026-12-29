@@ -26,7 +26,7 @@ export async function handleAccount(req: Request, url: URL, hub: HubCore, s: Set
 
 function signIn(req: Request, s: Settings, status: number) {
   const { field, cookie } = formSecret(req, s);
-  return page(status, "Your account", `<p>Manage your API keys on this hub.</p>
+  return page(status, "Your account", `<p>Manage your API keys and connected apps on this hub.</p>
     <form method="post" action="/account">${field}<button class="main" name="action" value="sign-in">Sign in with GitHub</button></form>`, [cookie]);
 }
 
@@ -34,6 +34,7 @@ function signIn(req: Request, s: Settings, status: number) {
 
 const DAY = 24 * 3_600_000;
 const day = (t: number) => new Date(t).toISOString().slice(0, 10);
+const exact = (t: number) => `${day(t)} ${new Date(t).toISOString().slice(11, 16)} UTC`;
 const time = (t: number, words: string) => `<time datetime="${new Date(t).toISOString()}">${words}</time>`;
 function ago(t: number | null): string {
   if (t === null) return "never";
@@ -49,6 +50,7 @@ const hidden = (fields: Record<string, string>) => Object.entries(fields).map(([
 
 function show(hub: HubCore, me: Browser, secret: string) {
   const keys = hub.listKeys(me.account);
+  const apps = hub.listApps(me.account);
   return page(200, "Your account", `
     <p>You are <b>${esc(me.account)}</b> on this hub, signed in as <b>${esc(me.github_login)}</b> on GitHub.</p>
     <h2>API keys</h2>
@@ -61,7 +63,13 @@ function show(hub: HubCore, me: Browser, secret: string) {
     <form method="post" action="/account">${hidden({ secret, id: randomHex(16) })}
       <label>Name of the new key <input name="name" required maxlength="60" autocomplete="off"></label>
       <label>Ends <select name="days"><option value="30">in 30 days</option><option value="90" selected>in 90 days</option><option value="365">in a year</option><option value="">never</option></select></label>
-      <label><button name="action" value="create-key">Create key</button></label></form>`, [], true);
+      <label><button name="action" value="create-key">Create key</button></label></form>
+    <h2>Connected apps</h2>
+    <p class="soft">Each time you connect an app, on any device, it is listed here.</p>
+    ${apps.length ? table(["App", "Connected", "Last used"], apps.map((a) => [
+      `${esc(a.client_name)} <span class="soft">${esc(new URL(a.client_id).host)}</span>`, time(a.created_at, exact(a.created_at)), ago(a.used_at),
+      button(secret, "disconnect-app", "Disconnect", { id: a.id }, "", `${a.client_name}, connected ${exact(a.created_at)}`),
+    ])) : "<p>No app is connected.</p>"}`, [], true);
 }
 
 // ---- what it changes --------------------------------------------------------
@@ -91,6 +99,12 @@ async function change(hub: HubCore, me: Browser, secret: string, p: URLSearchPar
     const key = hub.listKeys(me.account).find((k) => k.id === id) ?? gone();
     if (!sure) return ask("Revoke this key?", `<p>Whatever uses <b>${esc(key.name)}</b> is cut off at once, also while it waits for a message. Triggers that were set with this key end too. This can't be undone.</p>`, "Revoke key");
     hub.revokeKey(me.account, id);
+    return redirect("/account");
+  }
+  if (action === "disconnect-app") {
+    const app = hub.listApps(me.account).find((a) => a.id === id) ?? gone();
+    if (!sure) return ask("Disconnect this app?", `<p><b>${esc(app.client_name)}</b>, connected ${exact(app.created_at)}, is cut off at once, also while it waits for a message. Its sessions stay in the list. To use the hub again, it has to sign in again.</p>`, "Disconnect");
+    hub.disconnectApp(me.account, id);
     return redirect("/account");
   }
   throw new Refusal("The hub doesn't know this action.");

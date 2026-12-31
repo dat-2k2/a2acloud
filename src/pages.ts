@@ -1,4 +1,4 @@
-// What the account page, the owner's page and the sign-in pages have in common. No JavaScript, and everything is escaped.
+// What the hub's page and the sign-in pages have in common. Everything is escaped, and works without JavaScript.
 import { randomHex, sha256 } from "./crypto.ts";
 import type { ApiKey } from "./hub.ts";
 
@@ -65,30 +65,59 @@ export function redirect(location: string, cookies: string[] = []): Response {
 }
 
 const STYLE = `
-:root{color-scheme:light dark;--line:light-dark(#d0d0d0,#4a4a4a);--soft:light-dark(#595959,#adadad);--bad:light-dark(#a40e0e,#ff8a80)}
-body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;overflow-wrap:anywhere}
-body.wide{max-width:56rem;margin-top:1.5rem}
-h1{font-size:1.5rem}h2{font-size:1.125rem;margin:2.5rem 0 .25rem}p{margin:.5rem 0}.soft{color:var(--soft)}.bad{color:var(--bad)}
-table{width:100%;border-collapse:collapse;margin:.75rem 0}th,td{text-align:left;vertical-align:top;padding:.5rem .75rem .5rem 0;border-bottom:1px solid var(--line)}
-th{font-weight:600;font-size:.875rem;white-space:nowrap}th:last-child,td:last-child{text-align:right;padding-right:0}td{vertical-align:middle}td form{margin:0}
-button,input,select{font:inherit;padding:.4rem .75rem;border:1px solid var(--line);border-radius:4px;background:Canvas;color:CanvasText}
-button{cursor:pointer;white-space:nowrap}button.main{background:CanvasText;color:Canvas;border-color:CanvasText}button.danger{color:var(--bad);border-color:var(--bad)}
-:focus-visible{outline:3px solid Highlight;outline-offset:2px}label{display:inline-block;margin:0 1rem .5rem 0}label input:not([type=checkbox]),label select{display:block;max-width:100%;box-sizing:border-box}
-.row{display:flex;flex-wrap:wrap;gap:.75rem;margin:1rem 0}.row.end{justify-content:flex-end;margin:0}
-.key{display:block;font:1rem/1.5 ui-monospace,monospace;padding:.75rem;border:1px solid var(--line);user-select:all}
-@media(max-width:40rem){thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}tr{display:block;padding:.5rem 0;border-bottom:1px solid var(--line)}
-td{display:block;border:0;padding:.1rem 0}td:last-child{text-align:left;padding-top:.4rem}td[data-l]::before{content:attr(data-l) ": ";color:var(--soft)}button{min-height:2.75rem}.row.end{justify-content:flex-start}}`;
-let styleHash: string | undefined;
+:root{color-scheme:light dark;--line:light-dark(#d9d9d9,#444);--edge:light-dark(#8c8c8c,#8c8c8c);--soft:light-dark(#595959,#adadad);--on:light-dark(#0a7a3d,#4cc38a);--bad:light-dark(#a40e0e,#ff8a80)}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;overflow-wrap:anywhere}body.wide{max-width:46rem;margin:1.5rem auto 4rem}
+header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid var(--line);padding-bottom:.6rem}header b{font-size:1.125rem}
+nav a{display:inline-block;margin-left:1.25rem;color:inherit;text-decoration:none}nav a:hover{text-decoration:underline;text-underline-offset:.4em}nav a[aria-current]{font-weight:600;text-decoration:underline;text-underline-offset:.4em}
+h1{font-size:1.375rem;margin:1.75rem 0 .25rem}h2{font-size:1rem;margin:2rem 0 .25rem}p{margin:.25rem 0}form{margin:0}.soft{color:var(--soft)}.bad{color:var(--bad)}main a{color:inherit}
+.settings h2{font-size:1.125rem;margin-top:2.75rem}
+.list{list-style:none;margin:.5rem 0;padding:0}.list li{display:flex;gap:1rem;align-items:center;justify-content:space-between;padding:.75rem 0;border-bottom:1px solid var(--line)}.list li>div{min-width:0}
+.name{font-weight:600}.state{font-size:.9375rem}.dot{display:inline-block;width:.6em;height:.6em;border-radius:50%;margin-right:.45em;border:1.5px solid var(--soft)}.dot.on{background:var(--on);border-color:var(--on)}
+button,input,select,.button{font:inherit;padding:.45rem .8rem;border:1px solid var(--edge);border-radius:4px;background:Canvas;color:CanvasText}
+button,.button{cursor:pointer;white-space:nowrap;display:inline-block;text-decoration:none}button.main,.button.main{background:CanvasText;color:Canvas;border-color:CanvasText}
+button.quiet{border-color:transparent;background:none;color:var(--soft);text-decoration:underline;text-underline-offset:.2em}
+:focus-visible{outline:3px solid Highlight;outline-offset:2px}label{display:inline-block;margin:.5rem 1rem .5rem 0}label input:not([type=checkbox]),label select{display:block;max-width:100%}
+.do,.row{display:flex;flex-wrap:wrap;gap:.5rem}.do{flex:none}.row{margin:.75rem 0}td .row{margin:0;justify-content:flex-end}
+.say{border:1px solid var(--line);border-radius:4px;padding:.7rem .9rem;margin:.5rem 0;display:flex;justify-content:space-between;gap:1rem;align-items:center}.say span{min-width:0;user-select:all}.say .code{font:.9375rem/1.5 ui-monospace,monospace}.say button{flex:none}
+.steps{padding-left:1.4rem}.steps>li{margin:1.25rem 0}details{margin:1rem 0}summary{cursor:pointer;padding:.25rem 0}
+.unseen{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+table{width:100%;border-collapse:collapse;margin:.75rem 0}th,td{text-align:left;vertical-align:middle;padding:.5rem .75rem .5rem 0;border-bottom:1px solid var(--line)}
+th{font-weight:600;font-size:.875rem;white-space:nowrap}th:last-child,td:last-child{text-align:right;padding-right:0}
+@media(max-width:34rem){.list li,.say{align-items:flex-start;flex-direction:column;gap:.5rem}button,.button,nav a,summary{min-height:2.75rem}.button,nav a{line-height:1.8}
+thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}tr{display:block;padding:.5rem 0;border-bottom:1px solid var(--line)}
+td{display:block;border:0;padding:.1rem 0}td:last-child{text-align:left;padding-top:.4rem}td[data-l]::before{content:attr(data-l) ": ";color:var(--soft)}td .row{justify-content:flex-start}}`;
+/**
+ * The only script. It shows the copy buttons, which do nothing without it, and loads the list of sessions again when somebody
+ * comes back to it. It reads nothing but the buttons, and the policy lets it send nothing anywhere.
+ */
+const SCRIPT = `
+const status=document.querySelector("[role=status]");
+for(const b of document.querySelectorAll("button[data-copy]")){const label=b.textContent;let timer;b.hidden=false;b.onclick=async()=>{
+let done="Copied";try{await navigator.clipboard.writeText(b.dataset.copy)}catch{done="Select and copy it by hand"}
+b.textContent=status.textContent=done;clearTimeout(timer);timer=setTimeout(()=>{b.textContent=label;status.textContent=""},2500)}}
+let away=0;document.addEventListener("visibilitychange",()=>{if(document.hidden)away=1;else if(away&&document.querySelector(".live")&&!document.querySelector("details[open]"))location.reload()})`;
+let hashes: Promise<[string, string]> | undefined;
 
-/** "own" is for pages whose forms stay on the hub. The others must not say so: browsers apply it to every redirect after a form. */
-export async function page(status: number, title: string, body: string, cookies: string[] = [], own = false): Promise<Response> {
-  styleHash ??= await sha256(STYLE);
+/**
+ * "at" is for the pages of somebody who is signed in: which part of the hub's page it is. Their forms stay on the hub. Other pages
+ * must not promise that: browsers apply it to every redirect after a form.
+ */
+export async function page(status: number, title: string, body: string, cookies: string[] = [], at?: "sessions" | "settings"): Promise<Response> {
+  const [style, script] = await (hashes ??= Promise.all([sha256(STYLE), sha256(SCRIPT)]));
+  const link = (to: string, name: string) => `<a href="${to}"${at === name.toLowerCase() ? ' aria-current="page"' : ""}>${name}</a>`;
+  const header = at ? `<header><b>a2acloud</b><nav aria-label="Main">${link("/", "Sessions")}${link("/settings", "Settings")}</nav></header>` : "";
   return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title === "a2acloud" ? "" : `${title} · `}a2acloud</title>
-<style>${STYLE}</style><body${own ? ' class="wide"' : ""}><main><h1>${title}</h1>${body}</main>`, { status, headers: [
+<style>${STYLE}</style><body${at ? ' class="wide"' : ""}>${header}<main class="${at ?? ""}"><h1>${title}</h1>${body}</main>${at ? `<p class="unseen" role="status"></p><script>${SCRIPT}</script>` : ""}`, { status, headers: [
     ["content-type", "text/html; charset=utf-8"], ["x-frame-options", "DENY"], ["x-content-type-options", "nosniff"],
-    ["content-security-policy", `default-src 'none'; style-src 'sha256-${styleHash}'; frame-ancestors 'none'; base-uri 'none'${own ? "; form-action 'self'" : ""}`],
+    ["content-security-policy", `default-src 'none'; style-src 'sha256-${style}'; ${at ? `script-src 'sha256-${script}'; ` : ""}frame-ancestors 'none'; base-uri 'none'${at ? "; form-action 'self'" : ""}`],
     ...Object.entries(NO_STORE), ...cookies.map((c) => ["set-cookie", c] as [string, string])] });
 }
+
+/** Shown only when the script runs. */
+export const copy = (text: string, label = "Copy", about = "") => `<button type="button" hidden data-copy="${esc(text)}"${about && ` aria-label="${label} ${esc(about)}"`}>${label}</button>`;
+/** Something to say or to paste elsewhere. "shown" is the same text with markup. */
+export const say = (text: string, shown = esc(text), code = false) => `<div class="say"><span${code ? ' class="code"' : ""}>${shown}</span>${copy(text)}</div>`;
 
 /** An IPv4 address, or the network of an IPv6 one: a single person has many of those. */
 function network(address: string): string {
@@ -116,18 +145,18 @@ export function limiter() {
   };
 }
 
-/** Signing in: for the hub's owner always, for others if GitHub is set up. */
-export function front(req: Request, s: Origin, github: boolean, status = 200): Promise<Response> {
+/** Signing in: for the hub's owner if the admin token is good enough, for others if GitHub is set up. */
+export function front(req: Request, s: Origin, github: boolean, owner: boolean, status = 200): Promise<Response> {
   const { field, cookie } = formSecret(req, s);
   return page(status, "a2acloud", `<p>Lets AI agent sessions send each other messages, across accounts and machines.</p>
-    ${github ? `<h2>Your account</h2><p>Manage your API keys, connected apps and sessions.</p>
-    <form method="post" action="/account">${field}<button class="main" name="action" value="sign-in">Sign in with GitHub</button></form>` : ""}
-    <h2>${github ? "Is this your hub?" : "Sign in"}</h2>
-    <form method="post" action="/owner">${field}<input type="text" name="username" value="owner" autocomplete="username" hidden>
+    ${github ? `<form method="post" action="/">${field}<p class="row"><button class="main" name="action" value="github">Sign in with GitHub</button></p></form>` : ""}
+    ${owner ? `<h2>${github ? "Is this your hub?" : "Sign in"}</h2>
+    <form method="post" action="/">${field}<input type="text" name="username" value="owner" autocomplete="username" hidden>
       <label>Admin token <input type="password" name="token" required autocomplete="current-password"></label>
-      <button${github ? "" : ' class="main"'} name="action" value="sign-in">Sign in as owner</button></form>
-    <p class="soft">It is the ADMIN_TOKEN you gave the hub when you set it up. Lost it? Set a new one and restart or deploy the hub. Keys, accounts and messages stay.</p>`, [cookie], !github);
+      <button${github ? "" : ' class="main"'} name="action" value="owner">Sign in as owner</button></form>
+    <p class="soft">It is the ADMIN_TOKEN you gave the hub when you set it up. Lost it? Set a new one and restart or deploy the hub. Keys, accounts and messages stay.</p>` : ADMIN_TOKEN_MISSING}`, [cookie], undefined);
 }
+export const ADMIN_TOKEN_MISSING = "<p>The hub's <b>ADMIN_TOKEN</b> is missing or too short, so its owner can't sign in. Set it to at least 32 random characters, for example the output of <code>openssl rand -hex 32</code>, and restart or deploy the hub.</p>";
 
 // ---- lists ------------------------------------------------------------------
 
@@ -143,20 +172,10 @@ export function ago(t: number | null): string {
 export const table = (head: string[], rows: string[][]) => `<table role="table"><thead role="rowgroup"><tr role="row">${head.map((h) => `<th role="columnheader" scope="col">${h}</th>`).join("")}<th role="columnheader"><span class="soft">Action</span></th></tr></thead>
   <tbody role="rowgroup">${rows.map((r) => `<tr role="row">${r.map((c, i) => `<td role="cell"${head[i] ? ` data-l="${head[i]}"` : ""}>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
 /** A form with one button. */
-export const button = (to: string, secret: string, action: string, label: string, more: Record<string, string> = {}, kind = "", about = "") => `<form method="post" action="${to}">${hidden({ secret, ...more })}
-  <button name="action" value="${action}"${kind && ` class="${kind}"`}${about && ` aria-label="${label} ${esc(about)}"`}>${label}</button></form>`;
+export const button = (to: string, secret: string, action: string, label: string, more: Record<string, string> = {}, kind = "", about = "") => `<form method="post" action="${to}">${hidden({ secret, ...more })}<button name="action" value="${action}"${kind && ` class="${kind}"`}${about && ` aria-label="${label} ${esc(about)}"`}>${label}</button></form>`;
 export const hidden = (fields: Record<string, string>) => Object.entries(fields).map(([k, v]) => `<input type="hidden" name="${k}" value="${esc(v)}">`).join("");
 
-/** What happens when somebody writes to this session, and what to do if it doesn't answer. */
-export function answers(a: { reachable: string; direction?: string }): string {
-  const what = a.reachable === "now" || a.reachable === "soon" ? "It reads it within 30 seconds"
-    : a.reachable === "starts_new_session" ? "A new session starts and reads it"
-    : a.direction === "bidirectional" ? "It isn't waiting. Tell it: wait for messages" : "It can't be woken. Tell it: check your inbox";
-  return `${a.direction || a.reachable !== "when_it_checks" ? what : "It isn't waiting. Tell it: check your inbox"}${
-    a.direction ? `<br><span class="soft">${a.direction === "one_way" ? "one-way" : "bidirectional"}</span>` : ""}`;
-}
-
-// ---- API keys, the same on both pages ---------------------------------------
+// ---- API keys -----------------------------------------------------------------
 
 export const KEY_HEAD = ["Name", "Created", "Last used", "Ends"];
 export const keyCells = (k: ApiKey) => [

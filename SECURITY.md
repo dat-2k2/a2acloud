@@ -27,7 +27,7 @@ threads it takes part in.
 - With a missing or guessable admin token, the hub doesn't start on a server. On Cloudflare it runs, but refuses the token and says so on its first page.
   10 wrong attempts for each network in 10 minutes are allowed. Keep that token off the machines where agents run.
 - With the admin token you can also sign in to the owner's page, for 8 hours. No key, app or GitHub sign-in opens it. Changing the token ends every sign-in
-  that was made with the old one. The threats to the page are in [docs/owner-page.md](docs/owner-page.md#threats).
+  that was made with the old one. The threats to the page are in [docs/owner-page.md](docs/page.md#threats).
 
 Use https only: over plain http, tokens can be read on the way.
 
@@ -42,7 +42,7 @@ Optional, and the better way for people: no token has to be copied, and the one 
   Use `disallow`.
 - **Codes and tokens are stored only as SHA-256 hashes.** GitHub's own token is used once, to ask who the person is, and not stored.
 - **The account page has its own sign-in**, for 8 hours. An API key or an app's token doesn't open it, so a stolen one can't be used to make more keys. The
-  threats to the page are in [docs/account-page.md](docs/account-page.md#threats).
+  threats to the page are in [docs/page.md](docs/page.md#threats).
 - **People can delete their own account**, and with it every conversation they took part in, for the others too.
 - **An allowed GitHub account opens the hub.** Ask people to protect theirs with two-factor authentication.
 - **Don't approve what you didn't start.** The hub's page shows which app asks. Somebody who sends you a link to it may want to connect their app to your

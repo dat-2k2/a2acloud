@@ -166,7 +166,7 @@ async function approve(req: Request, s: Settings): Promise<Response> {
   } catch (e) { return refused(e); }
 }
 
-/** Without an ask, the person signs in to the account page. Null if the request doesn't fit in a cookie. */
+/** Without an ask, the person signs in to the hub's page. Null if the request doesn't fit in a cookie. */
 export async function toGithub(req: Request, ask: Ask | null, s: Settings): Promise<Response | null> {
   const state = randomHex(32);
   const verifier = randomHex(32);
@@ -195,13 +195,13 @@ async function callback(req: Request, p: URLSearchParams, hub: HubCore, s: Setti
     const pending = await open(await cookieKey(s), jar.get(req, loginCookie(state)) ?? "").then((t) => JSON.parse(t) as Pending).catch(() => null);
     if (!pending || pending.until <= Date.now() || state !== pending.state) throw new Refusal("This sign-in wasn't started in this browser, or it took too long. Please start again.", 403);
     const code = p.get("code");
-    if (!code && !pending.ask) return redirect("/account", done);
+    if (!code && !pending.ask) return redirect("/", done);
     if (!code) return back(pending.ask!, s, { error: "access_denied", error_description: "GitHub did not confirm the sign-in" }, done);
     const user = await askGithub(code, pending.verifier, s, from);
     const ours = pending.ask ? await hub.startSignIn(user, pending.ask) : await hub.startBrowser(user);
     if (!ours) throw new Refusal(`${user.login} (GitHub ID ${user.id}) isn't allowed on this hub. Ask its owner to allow you.`, 403);
     if (!pending.ask) await hub.endBrowser(jar.get(req, "session") ?? "");
-    if (!pending.ask) return redirect("/account", [...done, jar.set("session", ours, BROWSER_S)]);
+    if (!pending.ask) return redirect("/", [...done, jar.set("session", ours, BROWSER_S)]);
     return back(pending.ask, s, { code: ours }, done);
   } catch (e) { return refused(e, done); }
 }

@@ -3,7 +3,7 @@ import { sha256 } from "./crypto.ts";
 import type { Config } from "./hub.ts";
 import { limiter } from "./pages.ts";
 
-const WRONG = 10; // attempts for each network in 10 minutes, on the owner's page and for scripts together
+const WRONG = 10; // attempts for each network in 10 minutes, on the page and for scripts together
 const wrong = limiter();
 
 /** The admin token can create accounts, so a guessable one opens the hub to anybody. */

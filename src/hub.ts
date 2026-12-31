@@ -75,7 +75,7 @@ export type Wait = {
 
 /** What a request proved with its token: whom it acts for, and what has to stay in place for that. */
 export type Access = { account: string; key: string; signIn: null } | { account: string; key: null; signIn: string };
-/** Somebody who is signed in on the account page. */
+/** Somebody who is signed in on the page with GitHub. */
 export type Browser = { account: string; hash: string; github_id: number; github_login: string };
 export type ApiKey = { id: string; name: string; created_at: number | null; expires_at: number | null; last_used_at: number | null };
 
@@ -334,7 +334,7 @@ export class HubCore {
     return k.expires_at !== null && k.expires_at <= Date.now() ? "Your hub token has expired." : null;
   }
 
-  // ---- the account page ---------------------------------------------------
+  // ---- the page, for people --------------------------------------------------
 
   /** Null if this GitHub user is not allowed here. */
   async startBrowser(github: { id: number; login: string }): Promise<string | null> {
@@ -400,11 +400,6 @@ export class HubCore {
     return true;
   }
 
-  /** The account's own addresses, as its sessions see them. */
-  listSessions(account: string) {
-    return this.listAgents(account).filter((a) => a.address.startsWith(account + "/"))
-      .map((a) => ({ ...a, has_trigger: this.hasTrigger(a.address) }));
-  }
   hasTrigger(address: string): boolean {
     return Boolean(this.agent(address)?.fire_url);
   }
@@ -431,7 +426,7 @@ export class HubCore {
     this.recheckWaiters(account);
   }
 
-  // ---- the owner's page ---------------------------------------------------
+  // ---- the page, for the owner -----------------------------------------------
 
   /** "admin" stands for the admin token that opened the session. With another token, the session is over. */
   async startOwner(admin: string, ttlMs: number): Promise<string> {

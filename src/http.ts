@@ -2,10 +2,9 @@ import { createMcpHandler } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { checkAdminToken } from "./admin.ts";
 import type { Config, HubCore } from "./hub.ts";
-import { handleAccount } from "./account.ts";
 import { challenge, handleLogin, loginSettings } from "./login.ts";
 import { buildServer, text } from "./mcp.ts";
-import { handleOwner } from "./owner.ts";
+import { handlePage } from "./page.ts";
 import { limited, page } from "./pages.ts";
 
 const Name = z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/);
@@ -31,12 +30,8 @@ export async function handle(req: Request, hub: HubCore, config: Config, from: s
     return json({ ok: true });
   }
   const login = loginSettings(config);
-  const owner = await handleOwner(req, url, hub, config, login, from);
-  if (owner) return owner;
-  if (login) {
-    const answer = await handleLogin(req, url, hub, login, from) ?? await handleAccount(req, url, hub, login);
-    if (answer) return answer;
-  }
+  const answer = await handlePage(req, url, hub, config, login, from) ?? (login && await handleLogin(req, url, hub, login, from));
+  if (answer) return answer;
   // Somebody who mistyped the address in a browser.
   if (req.method === "GET" && url.pathname !== "/mcp" && !req.headers.has("authorization") && req.headers.get("accept")?.includes("text/html"))
     return page(404, "There is nothing here", `<p><a href="/">Go to the hub's first page</a></p>`);

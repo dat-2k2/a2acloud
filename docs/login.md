@@ -62,14 +62,14 @@ they keep using an `a2a_` token.
 **The hub issues its own tokens, and they are opaque.** The specification forbids passing GitHub's on. A signed token (JWT) stays valid until it
 expires, but removing someone has to work at once. So each request looks the token up, as with `a2a_` tokens.
 
-**People are allowed one by one, by the hub's owner**, on the [owner's page](owner-page.md) or the command line. `allow alice octocat` looks up the numeric ID and stores that. `disallow alice` ends the
+**People are allowed one by one, by the hub's owner**, on the [page](page.md) or the command line. `allow alice octocat` looks up the numeric ID and stores that. `disallow alice` ends the
 sign-in but keeps the account and its fixed token. `remove alice` deletes the account, as before. One GitHub user belongs to one account. An account
 that is linked already must be disallowed first. Because a mistyped name may belong to a stranger, the command shows the person's name, ID and profile, and
 asks. Rejected: a list in an environment variable (needs
 a restart, two places to look), a GitHub organization or team (needs more permissions, and being in it isn't the admin's decision).
 
 **A token and a sign-in are separate.** An account can have both. `--days` and `replace` are about the token only, `disallow` about sign-ins only, and
-both commands say so when the other is left. Keys that a person made on the [account page](account-page.md) end with `disallow` too. `remove` ends everything. Tokens are in a table of their own.
+both commands say so when the other is left. Keys that a person made on the [page](page.md) end with `disallow` too. `remove` ends everything. Tokens are in a table of their own.
 
 **Half of the settings is an error.** The Node server refuses to start; on Cloudflare the hub logs the problem and signing in stays off. Without the
 settings, tokens from earlier sign-ins are refused.

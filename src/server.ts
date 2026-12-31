@@ -90,7 +90,7 @@ const server = createServer(async (req, res) => {
     const body = req.method === "GET" ? undefined : (Readable.toWeb(req) as unknown as ReadableStream);
     // Behind a proxy, the last address in this header is the one the proxy saw.
     const from = req.headers["x-forwarded-for"]?.toString().split(",").at(-1)!.trim() ?? req.socket.remoteAddress ?? "";
-    // The address the browser used, as far as it is known. Only the owner's page depends on it.
+    // The address the browser used, as far as it is known. Only the page depends on it.
     const base = URL.parse(`${req.headers["x-forwarded-proto"] === "https" ? "https" : "http"}://${req.headers.host}`);
     const address = base && base.href === `${base.origin}/` ? base.origin : "http://hub";
     const response = await handle(new Request(address + req.url, { method: req.method, headers, body, signal: gone.signal, duplex: "half" } as RequestInit), hub, env, from);

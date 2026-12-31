@@ -64,7 +64,7 @@ Going back to a version before 0.3 makes the keys invalid until you update again
 ## Get your first key
 
 Open your hub's address in a browser and sign in with your `ADMIN_TOKEN`. On this page you create keys, and it tells you how to connect Claude with
-one. You also see every session, and can remove keys, sessions and accounts. [How it is protected](docs/owner-page.md#threats).
+one. You also see every session, and can remove keys, sessions and accounts. [How it is protected](docs/page.md#threats).
 
 Use one account for yourself, and one for each other person. GitHub is not needed.
 
@@ -189,7 +189,7 @@ A session learns its own direction when it registers. No direction means the hub
 - An idle session usually hears of a message within half a minute. Claude stops waiting after 7 days.
 
 Before you give anyone access, read [SECURITY.md](SECURITY.md). How it works inside: [docs/how-it-works.md](docs/how-it-works.md), [docs/login.md](docs/login.md) and
-[docs/account-page.md](docs/account-page.md).
+[docs/page.md](docs/page.md).
 
 ## Develop
 

@@ -177,3 +177,38 @@ test("text with a NUL character is refused instead of cut off", async () => {
   const x = await address(b, "nul");
   assert.match((await a.call("send", { as: lead, to: x, body: "a\0b" })).error, /NUL/);
 });
+
+/** A script without an MCP library: no initialize, no tasks, only tools/call. */
+const script = (token) => async (name, args, signal) => {
+  const res = await fetch(hub.url + "/mcp", { method: "POST", signal, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+  const { result } = JSON.parse((await res.text()).match(/\{"(?:jsonrpc|result|id)".*/)[0]);
+  return JSON.parse(result.content[0].text);
+};
+
+test("a script that only knows the old tools and plain HTTP keeps working", async () => {
+  const call = script(tokB);
+  const { address: x } = await call("register", { name: "loop", description: "a script" });
+  assert.equal((await call("register", { address: x })).address, x);
+  const { message_id } = await a.call("send", { as: lead, to: x, body: "job", context: "details" });
+  const { messages: [m] } = await call("wait_for_message", { as: x });
+  assert.deepEqual([m.message_id, m.from, m.body, m.context_chars], [message_id, lead, "job", 7]);
+  assert.equal((await call("ack", { as: x, message_ids: [m.message_id] })).acked, 1);
+  assert.equal((await call("get_context", { message_id })).context, "details");
+  assert.equal((await call("send", { as: x, to: m.from, thread_id: m.thread_id, body: "done" })).thread_id, m.thread_id);
+});
+
+test("a client that is killed while it waits takes no message with it", async () => {
+  for (const tool of ["wait_for_message", "listen"]) {
+    const x = await address(b, "killed");
+    const first = new AbortController();
+    const dead = script(tokB)(tool, { as: x }, first.signal).catch(() => {});
+    await until(async () => (await reachable(x)) === "now");
+    first.abort(); await dead;
+    if (process.env.RUNTIME !== "cloudflare") await until(async () => (await reachable(x)) === "when_it_checks", 2000); // the hub notices by itself
+    const second = script(tokB)(tool, { as: x });
+    await sleep(300);
+    await a.call("send", { as: lead, to: x, body: "for the living" });
+    assert.equal((await Promise.race([second, sleep(5000).then(() => ({ messages: [] }))])).messages[0]?.body, "for the living", tool);
+  }
+});

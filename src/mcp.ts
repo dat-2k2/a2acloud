@@ -74,7 +74,8 @@ function waitStore(hub: HubCore, account: string): TaskStore {
   };
 }
 
-export function buildServer(hub: HubCore, access: Access): McpServer {
+/** "gone" says that the client has hung up. */
+export function buildServer(hub: HubCore, access: Access, gone: AbortSignal): McpServer {
   const { account } = access;
   const tasks = new TasksExtension(waitStore(hub, account), { principal: () => account });
   const server = new McpServer({ name: "a2acloud", version: "0.5.0" }, { instructions: INSTRUCTIONS, extensions: [tasks] });
@@ -136,7 +137,7 @@ export function buildServer(hub: HubCore, access: Access): McpServer {
   server.registerTool("listen", LISTEN, async (a, ctx) => {
     const canWake = declaresTasksExtension(ctx);
     hub.noteCanWake(account, a.as, canWake);
-    const now = await hub.listen(access, a.as, a.seen, canWake ? 0 : LIMITS.waitSeconds * 1000);
+    const now = await hub.listen(access, a.as, a.seen, canWake ? 0 : LIMITS.waitSeconds * 1000, gone);
     if (!canWake || !now.ok || now.messages.length) return reply(present(now, account, canWake));
     return tasks.create(ctx, { context: { as: a.as, listen: true } });
   });
@@ -185,7 +186,7 @@ export function buildServer(hub: HubCore, access: Access): McpServer {
     inputSchema: z.object({ as: oldAs }),
   }, async (a, ctx) => {
     hub.noteCanWake(access.account, a.as, declaresTasksExtension(ctx));
-    if (!declaresTasksExtension(ctx)) return reply(await hub.checkInbox(access, a.as, LIMITS.waitSeconds * 1000));
+    if (!declaresTasksExtension(ctx)) return reply(await hub.checkInbox(access, a.as, LIMITS.waitSeconds * 1000, gone));
     const now = await hub.checkInbox(access, a.as, 0);
     if (!now.ok || now.messages.length) return reply(now);
     return tasks.create(ctx, { context: { as: a.as } });

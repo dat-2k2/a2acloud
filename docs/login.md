@@ -156,8 +156,29 @@ copy, and that person has to sign in again. Also untested is whether claude.ai l
 
 ## What the owner has to do
 
-1. Create a GitHub OAuth app with the callback URL `https://<hub>/oauth/callback`.
-2. Give the hub `PUBLIC_URL`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`.
-3. Allow each person: `allow <name> <github-username>`.
+1. On GitHub, open **Settings > Developer settings > OAuth Apps > New OAuth App**. The name and homepage are up to you, and public. The callback URL is
+   `https://hub.example.com/oauth/callback`, with your own domain. Leave **Enable Device Flow** off, and wildcard matching too. Whether tokens expire
+   makes no difference here.
+2. Register it, then click **Generate a new client secret**.
+3. Give both values to the hub:
+   - **Docker:** put `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` in `.env`, then `docker compose up -d`. If you run the hub without `compose.yaml`, also
+     set `PUBLIC_URL=https://hub.example.com`.
+   - **Node without Docker:** set `PUBLIC_URL`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` in the environment, next to `ADMIN_TOKEN`.
+   - **Cloudflare:** run `npx wrangler secret put` three times, for `PUBLIC_URL`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`.
+4. Let each person in: on the hub's page, at **Settings > Let someone in with GitHub**, or on the command line:
 
-The steps are in the [README](../README.md#sign-in-with-github-optional).
+```bash
+docker compose exec hub node src/cli.ts allow alice octocat    # account name, then GitHub username
+```
+
+It shows who that is and asks. The hub remembers GitHub's number for the person, so a changed or reused username makes no difference. `list` shows who
+is allowed. `disallow alice` ends the sign-ins of alice at once, and the keys that alice made. `remove alice` deletes the account.
+
+Does the person already have an account with a token? Use its name, and they keep their sessions and messages. The old token keeps working until they
+revoke it on the hub's page. Triggers set with [`/wake`](how-it-works.md#starting-a-session-when-none-is-open) end with the token that set them.
+
+People then open the hub's address, sign in, and get the steps to connect Claude.
+
+Claude and Claude Code can sign people in. For another app that has a client metadata document (CIMD), set `LOGIN_CLIENTS` to all documents to accept,
+separated by commas. This replaces the default, so include Claude's two from [the table above](#what-the-clients-support). An app that you take off the list is cut off when the hub
+restarts. Other apps use a token.

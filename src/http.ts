@@ -84,7 +84,7 @@ export async function handle(req: Request, hub: HubCore, config: Config, from: s
     const response = await createMcpHandler(() => {
       // Sending the body can take a while. Access may have ended since.
       if ((ended = hub.ended(access) !== null)) throw new Error("access ended");
-      return buildServer(hub, access);
+      return buildServer(hub, access, req.signal);
     }, { responseMode: "sse", maxRequestBodySize: MAX_BODY }).fetch(req);
     return ended ? refuse("unknown or expired token") : response;
   }

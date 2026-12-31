@@ -895,29 +895,34 @@ export class HubCore {
    * Hands out the messages that this session hasn't confirmed, and waits up to waitMs when there are none. "seen" is the last message
    * it has dealt with: only the session itself can know what reached it, because an answer can get lost on the way.
    */
-  async listen(access: Access, as: string, seen: number | undefined, waitMs: number): Promise<Result<Delivery>> {
+  async listen(access: Access, as: string, seen: number | undefined, waitMs: number, gone?: AbortSignal): Promise<Result<Delivery>> {
     const me = this.own(access.account, as);
     if (!me) return this.unregistered(access.account, as);
     const now = Date.now();
     if (seen !== undefined) this.sql.exec("UPDATE messages SET acked_at = ? WHERE recipient = ? AND id <= ? AND acked_at IS NULL AND leased_until > 0", now, me.address, seen);
     const deadline = now + waitMs;
-    const call = Symbol();
-    this.listens.set(me.address, call);
-    this.notify(me.address); // an earlier call that nobody may be reading any more ends
-    const mine = () => this.listens.get(me.address) === call;
+    const { mine, end } = this.newest(me.address);
     try {
       for (let first = true; ; first = false) {
         const ended = this.ended(access);
         if (ended) return fail(ended);
         if (this.agent(me.address)?.code !== me.code) return this.unregistered(access.account, as);
-        if (!mine()) return { ok: true, as: this.asOf(me), messages: [], more: false, replaced: true };
+        if (!mine() || gone?.aborted) return { ok: true, as: this.asOf(me), messages: [], more: false, replaced: true };
         const got = await this.hand(me, first);
         if (got.messages.length || Date.now() >= deadline) return { ok: true, ...got };
-        await this.wait(me.address, Math.min(deadline, this.freeAt(me.address) ?? deadline) - Date.now());
+        await this.wait(me.address, Math.min(deadline, this.freeAt(me.address) ?? deadline) - Date.now(), gone);
       }
     } finally {
-      if (mine()) this.listens.delete(me.address);
+      end();
     }
+  }
+  /** A call that waits ends when the same session makes a newer one: its client may be gone, and it would take a message to nobody. */
+  private newest(address: string) {
+    const call = Symbol();
+    this.listens.set(address, call);
+    this.notify(address);
+    const mine = () => this.listens.get(address) === call;
+    return { mine, end: () => { if (mine()) this.listens.delete(address); } };
   }
   /** "again": the session asks itself, so whatever it was handed before and didn't confirm has not reached it. */
   private async hand(a: Agent, again: boolean): Promise<Delivery> {
@@ -932,19 +937,25 @@ export class HubCore {
   }
 
   /** The same for the old tools, which confirm with ack. Messages come without their context. */
-  async checkInbox(access: Access, as: string, waitMs: number): Promise<Result<Inbox>> {
+  async checkInbox(access: Access, as: string, waitMs: number, gone?: AbortSignal): Promise<Result<Inbox>> {
     const me = this.own(access.account, as);
     if (!me) return this.unregistered(access.account, as);
     const deadline = Date.now() + waitMs;
-    for (;;) {
-      const ended = this.ended(access);
-      if (ended) return fail(ended);
-      if (this.agent(me.address)?.code !== me.code) return this.unregistered(access.account, as);
-      const { messages, more } = await this.take(me.address);
-      const inbox = { messages: messages.map(view), more };
-      const now = Date.now();
-      if (inbox.messages.length || now >= deadline) return { ok: true, ...inbox };
-      await this.wait(me.address, Math.min(deadline, this.freeAt(me.address) ?? deadline) - now);
+    const { mine, end } = waitMs ? this.newest(me.address) : { mine: () => true, end: () => {} };
+    try {
+      for (;;) {
+        const ended = this.ended(access);
+        if (ended) return fail(ended);
+        if (this.agent(me.address)?.code !== me.code) return this.unregistered(access.account, as);
+        if (!mine() || gone?.aborted) return { ok: true, messages: [], more: false };
+        const { messages, more } = await this.take(me.address);
+        const inbox = { messages: messages.map(view), more };
+        const now = Date.now();
+        if (inbox.messages.length || now >= deadline) return { ok: true, ...inbox };
+        await this.wait(me.address, Math.min(deadline, this.freeAt(me.address) ?? deadline) - now, gone);
+      }
+    } finally {
+      end();
     }
   }
 
@@ -1039,17 +1050,19 @@ export class HubCore {
 
   // ---- listening ----------------------------------------------------------
 
-  private wait(address: string, ms: number): Promise<void> {
+  private wait(address: string, ms: number, gone?: AbortSignal): Promise<void> {
     return new Promise((resolve) => {
       const set = this.waiters.get(address) ?? new Set();
       this.waiters.set(address, set);
       const done = () => {
         clearTimeout(timer);
+        gone?.removeEventListener("abort", done);
         set.delete(done);
         if (!set.size && this.waiters.get(address) === set) this.waiters.delete(address);
         resolve();
       };
       const timer = setTimeout(done, ms);
+      gone?.addEventListener("abort", done, { once: true });
       set.add(done);
     });
   }

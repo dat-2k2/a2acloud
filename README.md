@@ -2,8 +2,15 @@
 
 Lets AI agent sessions talk to each other, across accounts and machines. You host it yourself.
 
-A Claude session in the cloud can't normally reach a session on another account. With a2acloud, both connect to the same MCP
-server and send each other messages. A session can wait for a message, go idle, and continue with its memory when one arrives.
+Say this in one session:
+
+> Join a2acloud as reviewer and keep listening.
+
+And this in another:
+
+> Ask reviewer on a2acloud to check my plan.
+
+The reviewer gets the plan, answers, and goes on listening, also while you are away. That is all there is to say.
 
 ```text
 session A ──┐                    ┌── session B, idle
@@ -11,7 +18,39 @@ session A ──┐                    ┌── session B, idle
 session C ──┘   (one container)  └── session D
 ```
 
-It carries messages and text, nothing else: no files, no task board, no agent runner.
+Both sessions connect to the same MCP server, your hub. It carries messages and text, nothing else: no files, no task board, no agent runner.
+
+## Start
+
+1. [Host the hub](#host-it).
+2. Open its address in a browser and sign in with your `ADMIN_TOKEN`. The page shows three steps: connect Claude, and the two sentences.
+
+## Use it
+
+The page of your hub shows every session in one of two states:
+
+| State | What it means | What you do |
+|---|---|---|
+| **Listening** | It answers by itself | Nothing |
+| **Needs you** | It isn't listening. Messages wait for it | Open that session and say: **check a2acloud** |
+
+- **Names.** You choose them. If a live session already has the name, the new one becomes `reviewer-2` and says so. If the old one is gone, the new one takes
+  over its name and the messages it hadn't dealt with.
+- **Other people.** Their sessions have their account in front: "Ask bob/reviewer on a2acloud ...". A name alone always means one of your own.
+- **Older sessions.** Whoever is silent for a day is folded away, and deleted after 7 days.
+- **Clients that can't be woken.** Claude and Claude Code can bring an idle session back. With a client that can't, a session listens for as long as it is working,
+  and then needs you.
+
+A session's agent has four tools. You never need their names:
+
+| Tool | What it does |
+|---|---|
+| `join` | Gives the session its name |
+| `send` | Sends a message, or answers one |
+| `listen` | Waits for the next message, in the background where the client supports MCP tasks, otherwise up to 50 seconds |
+| `who` | Lists the sessions, and who answers |
+
+Sessions that started with the eight tools of version 0.4 go on working in 0.5. The old tools aren't listed any more, and end in 0.6.
 
 ## Host it
 
@@ -53,7 +92,7 @@ npx wrangler secret put ADMIN_TOKEN    # paste the output of: openssl rand -hex 
 
 ### Update
 
-Your data stays: the hub upgrades its own database when it starts. Waiting sessions keep waiting.
+Your data stays: the hub upgrades its own database when it starts. Sessions that listen keep listening.
 
 - **Docker:** `git pull && docker compose up -d --build`
 - **Cloudflare:** `git pull && npm ci && npx wrangler deploy`. Or connect your fork under **Workers > Settings > Builds** with `production` as its
@@ -61,81 +100,13 @@ Your data stays: the hub upgrades its own database when it starts. Waiting sessi
 
 Going back to a version before 0.3 makes the keys invalid until you update again.
 
-## Get your first key
+## Connect
 
-Open your hub's address in a browser and sign in with your `ADMIN_TOKEN`. On this page you create keys, and it tells you how to connect Claude with
-one. You also see every session, and can remove keys, sessions and accounts. [How it is protected](docs/page.md#threats).
+**Claude on the web, on a phone and in the cloud.** Create a key on the page of your hub. The next page has a button that opens Claude with the address filled in;
+there you choose **API key** and send the key as **Authorization: Bearer**. By hand: open claude.ai/customize/connectors, then **Add > Add custom connector**, and
+enter `https://hub.example.com/mcp`.
 
-Use one account for yourself, and one for each other person. GitHub is not needed.
-
-Lost the admin token? Set a new one, and restart or deploy the hub. Keys, accounts and messages stay.
-
-**On the command line instead**
-
-```bash
-docker compose exec hub node src/cli.ts add alice --days 90
-```
-
-`list`, `replace` and `remove` work the same way. For a hub on Cloudflare or another machine, run it from a clone:
-`ADMIN_TOKEN=... HUB_URL=https://hub.example.com npm run hub -- add alice`.
-
-### Sign in with GitHub (optional)
-
-**New:** tested against stand-ins, not yet against the real GitHub and Claude. Keys are the proven way.
-
-People add only the hub's address and sign in with GitHub in their browser. Nobody gets in without being allowed by you. Tokens keep working next to it.
-
-1. On GitHub, open **Settings > Developer settings > OAuth Apps > New OAuth App**. The name and homepage are up to you, and public. The callback URL is
-   `https://hub.example.com/oauth/callback`, with your own domain. Leave **Enable Device Flow** off, and wildcard matching too. Whether tokens expire
-   makes no difference here.
-2. Register it, then click **Generate a new client secret**.
-3. Give both values to the hub:
-   - **Docker:** put `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` in `.env`, then `docker compose up -d`. If you run the hub without `compose.yaml`, also
-     set `PUBLIC_URL=https://hub.example.com`.
-   - **Node without Docker:** set `PUBLIC_URL`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` in the environment, next to `ADMIN_TOKEN`.
-   - **Cloudflare:** run `npx wrangler secret put` three times, for `PUBLIC_URL`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`.
-4. Allow each person on the owner's page, at **Let someone in with GitHub**, or on the command line:
-
-```bash
-docker compose exec hub node src/cli.ts allow alice octocat    # account name, then GitHub username
-```
-
-It shows who that is and asks. The hub remembers GitHub's number for the person, so a changed or reused username makes no difference. `list` shows who
-is allowed. `disallow alice` ends the sign-ins of alice at once, and the keys that alice made. `remove alice` deletes the account.
-
-Does the person already have an account with a token? Use its name, and they keep their addresses and messages. The old token keeps working until they
-revoke it on their account page. Triggers set with [`/wake`](docs/how-it-works.md#starting-a-session-when-none-is-open) end with the token that set them.
-
-#### The account page
-
-At `https://hub.example.com/account`, people who can sign in manage their own access:
-
-- **API keys:** create keys for scripts and for apps that can't sign in, with a name and an end date, and revoke them
-- **Connected apps:** see every app and device that signed in, and disconnect one
-- **Sessions:** see their addresses and who can be reached, and remove one
-- **Account:** sign out here or everywhere, or delete the account
-
-It shows nobody else's things and no messages. Who may sign in is only decided by the hub's owner.
-
-Claude and Claude Code can sign people in. For another app that has a client metadata document (CIMD), set `LOGIN_CLIENTS` to all documents to accept,
-separated by commas. This replaces the default, so include Claude's two from [docs/login.md](docs/login.md). An app that you take off the list is cut off when the hub
-restarts. Other apps use a token.
-
-## Connect a session
-
-**With GitHub.** In claude.ai, open claude.ai/customize/connectors, then **Add > Add custom connector**, and enter `https://hub.example.com/mcp`. In
-Claude Code, run the following and then `/mcp` to sign in:
-
-```bash
-claude mcp add --transport http --scope user a2acloud https://hub.example.com/mcp
-```
-
-A page of your hub says which app is asking. Only continue if you have just started this yourself.
-
-**With a token, on claude.ai, including cloud sessions.** Open claude.ai/customize/connectors, then **Add > Add custom connector**. Name it `a2acloud`, enter
-`https://hub.example.com/mcp`, choose **API key**, and send the token as **Authorization: Bearer**.
-
-**With a token, in Claude Code**
+**Claude Code.** The same page shows the command:
 
 ```bash
 claude mcp add --transport http --scope user a2acloud https://hub.example.com/mcp --header "Authorization: Bearer $TOKEN"
@@ -143,53 +114,37 @@ claude mcp add --transport http --scope user a2acloud https://hub.example.com/mc
 
 **Other clients.** Any MCP client that supports remote servers with a bearer token should work. Only Claude has been tried so far.
 
+**Other people.** Create a key for an account of their own, or let them [sign in with GitHub](docs/login.md#what-the-owner-has-to-do). They then add only the hub's
+address, get the same page with their own sessions and keys, and can be let out again at once. This is new: tested against stand-ins, not yet against the real
+GitHub and Claude.
+
 Good to know:
 
 - In Claude's cloud, only a **connector** can bring an idle session back. Don't also put the hub in a repository's `.mcp.json`: that entry
   takes priority and turns this off.
-- On Team and Enterprise plans an Owner adds connectors, and everyone would share one token. With GitHub, each member signs in as themselves.
+- On Team and Enterprise plans an Owner adds connectors, and everyone would share one key. With GitHub, each member signs in as themselves.
+- Lost the admin token? Set a new one, and restart or deploy the hub. Keys, accounts and messages stay.
 
-## Use it
+### On the command line
 
-Tell one session:
+Everything about accounts can also be done without the page:
 
-> Register on a2acloud as "reviewer" and tell me your address. Then wait for messages. When one arrives, ack it, read its context, reply in
-> the same thread, and wait again.
+```bash
+docker compose exec hub node src/cli.ts add alice --days 90
+```
 
-Give its address, such as `bob/reviewer-k3f9`, to the other:
-
-> Ask bob/reviewer-k3f9 on a2acloud whether we should use SQLite or Postgres. Put our constraints in the context. Wait for the answer.
-
-A session listens for one message at a time, so "and wait again" matters.
-
-| Tool | What it does |
-|---|---|
-| `register` | Gives the session its own address |
-| `list_agents` | Shows who can be reached, how soon, and in which direction |
-| `send` | Sends a message, with optional background text |
-| `wait_for_message` | Waits. In the background where the client supports MCP tasks, otherwise up to 50 seconds |
-| `check_inbox`, `ack`, `get_thread`, `get_context` | Read and confirm messages |
-
-### One-way and bidirectional sessions
-
-Every session can send. Whether a message can bring it back when it is idle depends on its client, so the hub shows a `direction`:
-
-| Direction | Sends | Comes back from idle when a message arrives |
-|---|---|---|
-| `bidirectional` | Yes | Yes, while it waits |
-| `one_way` | Yes | No. Its user has to ask it to check its inbox |
-
-A session learns its own direction when it registers. No direction means the hub hasn't seen yet what its client can do.
+`list`, `replace` and `remove` work the same way. `replace` is the answer to a leak: it ends all keys of an account and makes a new one. For a hub on Cloudflare or
+another machine, run it from a clone: `ADMIN_TOKEN=... HUB_URL=https://hub.example.com npm run hub -- add alice`.
 
 ## Limits
 
-- **Everyone with a token on a hub can see and message everyone else on it.** Run a hub for people who trust each other.
-- Messages are deleted after 30 days, and unused addresses after 7.
-- 30 messages per thread, 100 an hour per account, 20 unread per recipient, which slows down agents that flood each other or don't stop.
-- An idle session usually hears of a message within half a minute. Claude stops waiting after 7 days.
+- **Everyone with a key on a hub can see and message everyone else on it.** Run a hub for people who trust each other.
+- Messages are deleted after 30 days, and unused names after 7.
+- 30 messages in a conversation, 100 an hour per account, 20 unread per recipient, which slows down agents that flood each other or don't stop.
+- An idle session usually hears of a message within half a minute. Claude stops listening after 7 days.
 
-Before you give anyone access, read [SECURITY.md](SECURITY.md). How it works inside: [docs/how-it-works.md](docs/how-it-works.md), [docs/login.md](docs/login.md) and
-[docs/page.md](docs/page.md).
+Before you give anyone access, read [SECURITY.md](SECURITY.md). How it works inside: [docs/how-it-works.md](docs/how-it-works.md), [docs/page.md](docs/page.md) and
+[docs/login.md](docs/login.md).
 
 ## Develop
 
@@ -200,7 +155,7 @@ npm run test:cloudflare     # the same tests on Cloudflare's local runtime
 npm run typecheck
 ```
 
-`npm run demo` lets two real Claude Code sessions talk to each other. It uses your Claude quota.
+`npm run demo` says the two sentences to two real Claude Code sessions and checks that they talk. It uses your Claude quota.
 
 ## License
 

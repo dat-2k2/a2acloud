@@ -103,7 +103,7 @@ Going back to a version before 0.3 makes the keys invalid until you update again
 ## Connect
 
 **Claude on the web, on a phone and in the cloud.** Create a key on the page of your hub. The next page has a button that opens Claude with the address filled in;
-there you choose **API key** and send the key as **Authorization: Bearer**. By hand: open claude.ai/customize/connectors, then **Add > Add custom connector**, and
+there you choose **API key**, paste the key, and choose **Authorization: Bearer** under **Send as**. By hand: open claude.ai/customize/connectors, then **Add > Add custom connector**, and
 enter `https://hub.example.com/mcp`.
 
 **Claude Code.** The same page shows the command:

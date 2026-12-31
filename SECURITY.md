@@ -27,7 +27,7 @@ conversations it takes part in. Sessions of the *same* account trust each other:
 - With a missing or guessable admin token, the hub doesn't start on a server. On Cloudflare it runs, but refuses the token and says so on its first page.
   10 wrong attempts for each network in 10 minutes are allowed. Keep that token off the machines where agents run.
 - With the admin token you can also sign in to the hub's page as its owner, for 8 hours. No key, app or GitHub sign-in opens the owner's view. Changing the token ends every sign-in
-  that was made with the old one. The threats to the page are in [docs/owner-page.md](docs/page.md#threats).
+  that was made with the old one. The threats to the page are in [docs/page.md](docs/page.md#threats).
 
 Use https only: over plain http, tokens can be read on the way.
 

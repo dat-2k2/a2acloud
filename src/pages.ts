@@ -71,12 +71,12 @@ body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding
 header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid var(--line);padding-bottom:.6rem}header b{font-size:1.125rem}
 nav a{display:inline-block;margin-left:1.25rem;color:inherit;text-decoration:none}nav a:hover{text-decoration:underline;text-underline-offset:.4em}nav a[aria-current]{font-weight:600;text-decoration:underline;text-underline-offset:.4em}
 h1{font-size:1.375rem;margin:1.75rem 0 .25rem}h2{font-size:1rem;margin:2rem 0 .25rem}p{margin:.25rem 0}form{margin:0}.soft{color:var(--soft)}.bad{color:var(--bad)}main a{color:inherit}
-.settings h2{font-size:1.125rem;margin-top:2.75rem}
+.settings h2{font-size:1.125rem;margin-top:2.75rem}h3{font-size:1rem;margin:1.5rem 0 .25rem}
 .list{list-style:none;margin:.5rem 0;padding:0}.list li{display:flex;gap:1rem;align-items:center;justify-content:space-between;padding:.75rem 0;border-bottom:1px solid var(--line)}.list li>div{min-width:0}
 .name{font-weight:600}.state{font-size:.9375rem}.dot{display:inline-block;width:.6em;height:.6em;border-radius:50%;margin-right:.45em;border:1.5px solid var(--soft)}.dot.on{background:var(--on);border-color:var(--on)}
 button,input,select,.button{font:inherit;padding:.45rem .8rem;border:1px solid var(--edge);border-radius:4px;background:Canvas;color:CanvasText}
 button,.button{cursor:pointer;white-space:nowrap;display:inline-block;text-decoration:none}button.main,.button.main{background:CanvasText;color:Canvas;border-color:CanvasText}
-button.quiet{border-color:transparent;background:none;color:var(--soft);text-decoration:underline;text-underline-offset:.2em}
+button.quiet{border-color:transparent;background:none;color:var(--soft);text-decoration:underline;text-underline-offset:.2em}button[hidden]+form .quiet{padding-left:0}
 :focus-visible{outline:3px solid Highlight;outline-offset:2px}label{display:inline-block;margin:.5rem 1rem .5rem 0}label input:not([type=checkbox]),label select{display:block;max-width:100%}
 .do,.row{display:flex;flex-wrap:wrap;gap:.5rem}.do{flex:none}.row{margin:.75rem 0}td .row{margin:0;justify-content:flex-end}
 .say{border:1px solid var(--line);border-radius:4px;padding:.7rem .9rem;margin:.5rem 0;display:flex;justify-content:space-between;gap:1rem;align-items:center}.say span{min-width:0;user-select:all}.say .code{font:.9375rem/1.5 ui-monospace,monospace}.say button{flex:none}
@@ -84,7 +84,7 @@ button.quiet{border-color:transparent;background:none;color:var(--soft);text-dec
 .unseen{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 table{width:100%;border-collapse:collapse;margin:.75rem 0}th,td{text-align:left;vertical-align:middle;padding:.5rem .75rem .5rem 0;border-bottom:1px solid var(--line)}
 th{font-weight:600;font-size:.875rem;white-space:nowrap}th:last-child,td:last-child{text-align:right;padding-right:0}
-@media(max-width:34rem){.list li,.say{align-items:flex-start;flex-direction:column;gap:.5rem}button,.button,nav a,summary{min-height:2.75rem}.button,nav a{line-height:1.8}
+@media(max-width:34rem){.list li,.say{align-items:flex-start;flex-direction:column;gap:.5rem}button,.button,input:not([type=checkbox]),select,nav a,summary{min-height:2.75rem}.button,nav a{line-height:1.8}
 thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}tr{display:block;padding:.5rem 0;border-bottom:1px solid var(--line)}
 td{display:block;border:0;padding:.1rem 0}td:last-child{text-align:left;padding-top:.4rem}td[data-l]::before{content:attr(data-l) ": ";color:var(--soft)}td .row{justify-content:flex-start}}`;
 /**
@@ -94,8 +94,9 @@ td{display:block;border:0;padding:.1rem 0}td:last-child{text-align:left;padding-
 const SCRIPT = `
 const status=document.querySelector("[role=status]");
 for(const b of document.querySelectorAll("button[data-copy]")){const label=b.textContent;let timer;b.hidden=false;b.onclick=async()=>{
-let done="Copied";try{await navigator.clipboard.writeText(b.dataset.copy)}catch{done="Select and copy it by hand"}
-b.textContent=status.textContent=done;clearTimeout(timer);timer=setTimeout(()=>{b.textContent=label;status.textContent=""},2500)}}
+let done="Copied";try{await navigator.clipboard.writeText(b.dataset.copy)}catch{const t=b.closest(".say")?.querySelector("span");
+if(t)getSelection().selectAllChildren(t);done=t?"Selected. Copy it by hand":b.dataset.copy+"…"}
+b.textContent=status.textContent=done;clearTimeout(timer);timer=setTimeout(()=>{b.textContent=label;status.textContent=""},done==="Copied"?2500:15000)}}
 let away=0;document.addEventListener("visibilitychange",()=>{if(document.hidden)away=1;else if(away&&document.querySelector(".live")&&!document.querySelector("details[open]"))location.reload()})`;
 let hashes: Promise<[string, string]> | undefined;
 
@@ -117,7 +118,7 @@ export async function page(status: number, title: string, body: string, cookies:
 /** Shown only when the script runs. */
 export const copy = (text: string, label = "Copy", about = "") => `<button type="button" hidden data-copy="${esc(text)}"${about && ` aria-label="${label} ${esc(about)}"`}>${label}</button>`;
 /** Something to say or to paste elsewhere. "shown" is the same text with markup. */
-export const say = (text: string, shown = esc(text), code = false) => `<div class="say"><span${code ? ' class="code"' : ""}>${shown}</span>${copy(text)}</div>`;
+export const say = (text: string, shown = esc(text), code = false, what = "sentence") => `<div class="say"><span${code ? ' class="code"' : ""}>${shown}</span>${copy(text, "Copy", what)}</div>`;
 
 /** An IPv4 address, or the network of an IPv6 one: a single person has many of those. */
 function network(address: string): string {
@@ -146,13 +147,13 @@ export function limiter() {
 }
 
 /** Signing in: for the hub's owner if the admin token is good enough, for others if GitHub is set up. */
-export function front(req: Request, s: Origin, github: boolean, owner: boolean, status = 200): Promise<Response> {
+export function front(req: Request, s: Origin, github: boolean, owner: boolean, status = 200, wrong = ""): Promise<Response> {
   const { field, cookie } = formSecret(req, s);
   return page(status, "a2acloud", `<p>Lets AI agent sessions send each other messages, across accounts and machines.</p>
     ${github ? `<form method="post" action="/">${field}<p class="row"><button class="main" name="action" value="github">Sign in with GitHub</button></p></form>` : ""}
-    ${owner ? `<h2>${github ? "Is this your hub?" : "Sign in"}</h2>
+    ${owner ? `<h2>${github ? "Is this your hub?" : "Sign in"}</h2>${wrong && `<p class="bad" role="alert">${wrong}</p>`}
     <form method="post" action="/">${field}<input type="text" name="username" value="owner" autocomplete="username" hidden>
-      <label>Admin token <input type="password" name="token" required autocomplete="current-password"></label>
+      <label>Admin token <input type="password" name="token" required${github ? "" : " autofocus"} autocomplete="current-password"></label>
       <button${github ? "" : ' class="main"'} name="action" value="owner">Sign in as owner</button></form>
     <p class="soft">It is the ADMIN_TOKEN you gave the hub when you set it up. Lost it? Set a new one and restart or deploy the hub. Keys, accounts and messages stay.</p>` : ADMIN_TOKEN_MISSING}`, [cookie], undefined);
 }

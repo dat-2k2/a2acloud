@@ -76,7 +76,7 @@ test("two messages in a row: answering one leaves the other, and a guessed numbe
   await b.call("listen", { as, seen: 1e9 }).then((r) => assert.deepEqual(r.messages.map((m) => m.body), ["one", "two"]));
   const { messages: [one, two] } = await b.call("listen", { as });
   const sent = await b.call("send", { as, reply_to: two.id, body: "to two" });
-  assert.match(sent.next, new RegExp(`message ${one.id} yet`));
+  assert.match(sent.next, new RegExp(`already dealt with message ${one.id}, add seen: ${one.id}`));
   const left = await b.call("listen", { as });
   assert.deepEqual(left.messages.map((m) => m.id), [one.id]);
   await a.call("send", { as: lead, to: "bob/pair", body: "three" });
@@ -186,19 +186,66 @@ test("old and new sessions reach each other, and an old address works with the n
   await drain();
 });
 
-test("a session that is started for a role takes the role's name at once", async () => {
-  assert.equal((await hub.http("/wake", tokB, "PUT", { role: "worker", description: "w", url: `${fire.prefix}t/fire`, token: "t" })).status, 200);
+test("sessions that are started for a role share it: each has its own message, and can answer it", async () => {
+  const role = (role) => hub.http("/wake", tokB, "PUT", { role, description: "w", url: `${fire.prefix}${role}/fire`, token: "t" });
+  assert.equal((await role("worker")).status, 200);
   assert.deepEqual([(await row(b, "worker")).state, (await row(b, "worker")).now], ["listening", "Starts when a message arrives"]);
-  await a.call("send", { as: lead, to: "bob/worker", body: "job" });
+  await a.call("send", { as: lead, to: "bob/worker", body: "job 1" });
   await until(() => fire.fires.length === 1);
   assert.match(fire.fires[0].body.text, /Join a2acloud as "worker" and listen/);
-  const one = await join(b, "worker"), two = await join(b, "worker");
-  assert.deepEqual([one.name, two.name], ["worker", "worker"]);
-  const { messages: [m] } = await b.call("listen", { as: two.as });
-  assert.equal(m.body, "job");
-  assert.equal((await b.call("check_inbox", { as: "worker" })).ok, true, "and prompts from before still work");
-  await b.call("send", { as: two.as, reply_to: m.id, body: "done" });
-  await drain();
+  const get = async () => { const { as, name } = await join(b, "worker"); assert.equal(name, "worker"); return { as, got: (await b.call("listen", { as })).messages }; };
+  const one = await get();
+  await a.call("send", { as: lead, to: "bob/worker", body: "job 2" });
+  const two = await get();
+  assert.deepEqual([one.got.map((m) => m.body), two.got.map((m) => m.body)], [["job 1"], ["job 2"]]);
+  assert.ok((await b.call("listen", { as: two.as, seen: two.got[0].id })).task, "this doesn't confirm job 1");
+  assert.equal((await b.call("send", { as: one.as, reply_to: one.got[0].id, body: "done 1" })).ok, true);
+  await sleep(2200);
+  assert.equal((await b.call("check_inbox", { as: "worker" })).messages.length, 0, "all confirmed; and prompts from before still work");
+  // One that is read and never confirmed doesn't start sessions forever.
+  await role("careless");
+  const starts = () => fire.fires.filter((f) => f.url === "/careless/fire").length;
+  const s = await hub.session(tokB);
+  await a.call("send", { as: lead, to: "bob/careless", body: "no answer needed" });
+  for (let i = 1; i <= 3; i++) {
+    await until(() => starts() === i, 5000);
+    const got = await s.call("listen", { as: (await join(s, "careless")).as });
+    assert.deepEqual([got.messages.length, Boolean(got.messages[0].again), /also if it needed no answer/.test(got.next)], [1, i > 1, true]);
+  }
+  await sleep(3000);
+  assert.equal(starts(), 3);
+  for (const bad of ["my--worker", "nightly-"]) assert.equal((await role(bad)).status, 400, bad);
+  assert.equal((await role("customer-support-triage-worker-eu1")).status, 200);
+  assert.equal((await join(b, "customer-support-triage-worker-eu1")).name, "customer-support-triage-worker-eu1");
+  await s.close(); await drain();
+});
+
+test("every name that is given out can be written to, and long ones are not cut", async () => {
+  const long = "payments-service-reviewer-abcd"; // 30 characters
+  for (const name of [long, long, "payments-service-reviewer-for-alpha", "abcdefghijklmnopqrstuvwxy-1234"]) {
+    const r = await join(b, name);
+    if (name.length > 30) { assert.match(r.error, /30 characters/); continue; }
+    assert.equal((await a.call("send", { as: lead, to: `bob/${r.name}`, body: "x" })).to, `bob/${r.name}`);
+    assert.equal((await b.call("join", { name, as: r.as })).as, r.as);
+  }
+  assert.equal((await join(b, "clerk")).name, "clerk");
+  assert.equal((await join(b, "clerk")).name, "clerk-2");
+  assert.equal((await a.call("send", { as: lead, to: "bob/clerk #2", body: "x" })).to, "bob/clerk-2", "a number is part of the name");
+  const { address } = await b.call("register", { name: "a-rather-long-name-for-an-old1", description: "x" });
+  assert.equal((await a.call("send", { as: lead, to: address, body: "x" })).to, address);
+});
+
+test("whoever takes over a name is told what an earlier session was already given, and any client can take it on", async () => {
+  const s = await hub.session(tokB);
+  const old = await join(s, "deployer");
+  await a.call("send", { as: lead, to: "bob/deployer", body: "deploy" });
+  await s.call("listen", { as: old.as });
+  await sleep(QUIET + 200);
+  const next = await join(s, "deployer");
+  assert.equal(next.name, "deployer");
+  assert.match((await b.call("listen", { as: next.as })).messages[0].again, /earlier session/);
+  assert.equal((await a.call("list_agents")).find((x) => x.address === "bob/deployer").direction, "bidirectional");
+  await s.close();
 });
 
 test("sessions silent for long are folded away, and come back by joining", async () => {

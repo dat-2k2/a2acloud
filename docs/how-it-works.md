@@ -62,7 +62,8 @@ A name goes over to a new session of the same account when the old one is gone:
 |---|---|
 | An open `listen`, and its client has stopped asking about it | 90 seconds later (up to 4 minutes if the hub itself was restarted) |
 | Anything else: it may be working, or idle in a client that can't be woken | 30 minutes after its last call |
-| A role that sessions are started for | At once, unless a session is listening |
+
+A role that sessions are started for is different: several can work for it at once, so they share its name. Each gets its own messages and can answer them.
 
 ## Starting a session when none is open
 
@@ -74,7 +75,7 @@ curl -X PUT https://hub.example.com/wake -H "Authorization: Bearer $TOKEN" \
 ```
 
 Messages to `alice/worker` then start a new session. The new session is told to join as `worker` and listen. The hub starts at most one
-session every two minutes per address, and stops after three that never read their messages. This was tested only against a stand-in for
+session every two minutes per address. It stops after three that never read their messages, and for a message that was read three times and never confirmed. This was tested only against a stand-in for
 Anthropic's endpoint.
 
 ## Code

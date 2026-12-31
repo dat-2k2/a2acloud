@@ -65,7 +65,7 @@ test("sessions can be removed, and an account deleted only with the admin token"
   const { key } = await create(o, "gone");
   const s = await plain.session(key);
   const { address } = await s.call("register", { name: "x", description: "x" });
-  await o.act({ action: "remove-session", account: "gone", id: address, sure: "yes" });
+  await o.act({ action: "remove-session", account: "gone", id: address, sure: "yes", since: "" });
   assert.ok(!(await o.go("/")).html.includes(address));
   await s.close();
   assert.equal((await o.act({ action: "delete-account", account: "gone", sure: "yes" })).status, 403);
@@ -175,13 +175,13 @@ test("the owner is signed out after a while, and scripts can't guess the token e
 });
 
 test("the list says who answers, offers a sentence to copy, and folds away who is long silent", async () => {
-  const h = await startHub({ port: 18808, vars: { OLDER_MS: 1500 } });
+  const h = await startHub({ port: 18808, vars: { OLDER_MS: 1500, PUBLIC_URL: "https://hub.example.com" } });
   const o = await owner(h);
   const empty = (await o.go("/")).html;
   assert.equal((empty.match(/<li>/g) ?? []).length, 3, "three steps");
   assert.ok(empty.includes("Join a2acloud as reviewer and keep listening.") && empty.includes("Create a key"));
   const { key, html } = await create(o, "me");
-  assert.ok(html.includes(`connectorUrl=${encodeURIComponent(`${h.url}/mcp`)}`));
+  assert.ok(html.includes(`connectorUrl=${encodeURIComponent("https://hub.example.com/mcp")}`));
   const s = await h.modern(key);
   await s.call("join", { name: "gone", about: "x" });
   await sleep(1600);
@@ -202,8 +202,16 @@ test("the list says who answers, offers a sentence to copy, and folds away who i
   const above = (await o.go("/")).html.split("<main")[1].split('<ul class="list">')[0].replace(/^[^>]*>|<[^>]+>/g, " ").trim().split(/\s+/);
   assert.ok(above.length <= 60, above.join(" "));
   // With a second account, names are said in full.
-  await create(o, "ben");
+  const ben = await h.session((await create(o, "ben")).key);
+  await ben.call("join", { name: "his" });
+  await ben.close();
   assert.match((await o.go("/")).html, /data-copy="Ask me\/builder on a2acloud to "/);
+  // Between the question and the answer, another session takes over the name.
+  const question = formOf((await o.act({ action: "remove-session", account: "me", id: "me/builder" })).html, "/settings");
+  await o.act({ action: "remove-session", account: "me", id: "me/builder", sure: "yes", since: question.since });
+  const { as: again } = await s.call("join", { name: "builder" });
+  assert.equal((await o.post("/settings", { ...question, action: "remove-session" })).status, 404);
+  assert.ok((await s.call("listen", { as: again })).task);
   await s.close(); await h.close();
 });
 
@@ -254,7 +262,7 @@ test("many wrong attempts at once don't get past the limit, and line breaks arou
 test("the new key comes with the steps to use it, and messages are never shown", async () => {
   const o = await owner();
   const r = await create(o, "talk", "one");
-  assert.ok(r.html.includes(`${plain.url}/mcp`) && r.html.includes("claude.ai/customize/connectors?modal=add-custom-connector&#38;connectorName=a2acloud") && r.html.includes(`Bearer ${r.key}`));
+  assert.ok(r.html.includes(`${plain.url}/mcp`) && !r.html.includes("claude.ai/customize") && r.html.includes(`Bearer ${r.key}`));
   assert.match(r.html, /only works on this computer/);
   assert.match((await o.act({ action: "create-key", account: "talk" })).html, /href="\/settings">Back/);
   const s = await plain.session(r.key);

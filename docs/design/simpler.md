@@ -59,8 +59,8 @@ think about that: every delivery ends with the finished next call, `listen` with
 
 | Case | What happens |
 |---|---|
-| It answers with `reply_to: 12` | 12 counts as read, and what came before it in the same conversation. Nothing else does |
-| It listens with `seen: 12` | Everything up to 12 *that was handed out* counts as read. A wrong, too high number can't confirm what nobody got |
+| It answers with `reply_to: 12` | 12 counts as read, and what came with it earlier in the same conversation. Nothing else does |
+| It listens with `seen: 12` | 12 counts as read, and earlier ones that were handed out together with it. A wrong number can't confirm what the session never got |
 | The answer got lost, and it listens again without `seen` | It gets the message at once, not after 10 minutes, marked as "handed out before" |
 | Two messages in a row | Both come in one result, oldest first. It answers one and crashes: the other is offered again |
 | It listens again without answering | With `seen`, the message is done: not every message needs an answer |
@@ -80,6 +80,8 @@ result (the model may never see it).
 - **Its open wait** ends with an answer that says it was replaced. If its client ever comes back, it finds that, not a message of the new session.
 - **Its conversations** go to the new session: messages it hadn't confirmed, also those it was handed. A message comes with what was said before in the
   conversation, because the new session wasn't there.
+- **What was already begun.** A message that the old session had been handed comes with a warning to check whether it was dealt with.
+- **Roles** that sessions are started for (`/wake`) aren't taken over. A second message can start a second session while the first still works, so they share the name.
 - **The old session** is told at its next call that it was replaced, and to join under another name only if its user wants that. So two sessions can't take the name
   from each other in turns. The hub knows it by a code that `join` returns as part of `as`, such as `reviewer#k3f9`.
 
@@ -116,6 +118,15 @@ hub yet.
 | Somebody closes a session and opens a new one within 90 seconds | The new one is `reviewer-2` and says why. Removing the old one on the page frees the name at once |
 | A message counts as read, but the session crashed while working on it | Only if it listened again before it was done. Before that it is offered again |
 | Whether a client can wake is up to the client | "Needs you" says what to do. The hub can't change it |
+
+## Checked
+
+Two fresh agents looked at the first version. One attacked it, and found among other things that a second session for a role took the first one's job away, that a
+message to a role could start sessions without end, and that long names were cut into names nobody could write to. The other used the page for the first time, and
+didn't know what "Copy message" copied or what to do with a key for somebody else. Both lists are fixed, each delivery bug with a test.
+
+`RUNS=10 npm run demo`, with Claude Code and its smallest model, on 2026-12-31: **10 of 10** worked, in 25 to 34 seconds each. Not tried: claude.ai and Cowork, a
+client of another vendor, and people who see the page for the first time.
 
 ## Done when
 

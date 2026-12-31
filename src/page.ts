@@ -46,7 +46,8 @@ export async function handlePage(req: Request, url: URL, hub: HubCore, c: Config
       }
       if (action !== "owner" || noOwner) return await front(req, s, login !== null, !noOwner, req.method === "POST" ? 403 : 200);
       checkFormSecret(req, p, s);
-      await prove(p.get("token"), c, from);
+      const wrong = await prove(p.get("token"), c, from);
+      if (wrong) return await front(req, s, login !== null, true, wrong.status, wrong.message);
       return redirect("/", [jar.set("owner", await hub.startOwner(admin, Number(c.BROWSER_TTL_MS ?? HOURS * 3_600_000)), HOURS * 3600, "Strict")]);
     }
     if (req.method === "GET") return await (url.pathname === "/" ? showSessions : showSettings)(hub, me, s.origin, login);
@@ -75,10 +76,11 @@ function needsHttps(req: Request, url: URL, c: Config): Promise<Response> | null
     <p class="soft">Are you there already? Then the proxy in front of the hub doesn't tell it. Give the hub the setting PUBLIC_URL, such as https://hub.example.com, or let the proxy send X-Forwarded-Proto and the original Host.</p>`);
 }
 
-async function prove(token: string | null, c: Config, from: string) {
+/** What is wrong with this admin token, or null. */
+async function prove(token: string | null, c: Config, from: string): Promise<Refusal | null> {
   const answer = await checkAdminToken(token ?? "", c, from);
-  if (answer === "wait") throw new Refusal("Too many wrong attempts. Try again in 10 minutes.", 429);
-  if (answer === "wrong") throw new Refusal("That isn't the admin token. Go back and try again.", 403);
+  return answer === "wait" ? new Refusal("Too many wrong attempts. Try again in 10 minutes.", 429)
+    : answer === "wrong" ? new Refusal("That isn't the admin token. Try again.", 403) : null;
 }
 
 // ---- Sessions ---------------------------------------------------------------
@@ -86,7 +88,8 @@ async function prove(token: string | null, c: Config, from: string) {
 /** Documented at https://claude.com/docs/connectors/building/directory-vs-custom: it fills in the form, and the person confirms. */
 const claudeLink = (origin: string) => `https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=a2acloud&connectorUrl=${encodeURIComponent(`${origin}/mcp`)}`;
 const connect = (origin: string, main = true) => `<a class="button${main ? " main" : ""}" href="${esc(claudeLink(origin))}" target="_blank" rel="noreferrer">Connect Claude</a>`;
-const unreachable = (origin: string) => localhost(new URL(origin)) ? `<p class="bad">This address only works on this computer. Claude on the web and in the cloud can't reach it.</p>` : "";
+const local = (origin: string) => localhost(new URL(origin));
+const unreachable = (origin: string) => local(origin) ? `<p class="bad">This address only works on this computer. Claude on the web and in the cloud can't reach it.</p>` : "";
 const command = (origin: string, key?: string) => `claude mcp add --transport http --scope user a2acloud ${origin}/mcp${key ? ` --header "Authorization: Bearer ${key}"` : ""}`;
 const joinAs = (name: string) => say(`Join a2acloud as ${name} and keep listening.`, `Join a2acloud as <b>${name}</b> and keep listening.`);
 
@@ -96,34 +99,37 @@ const act = (me: Viewer, action: string, label: string, more: Record<string, str
 function showSessions(hub: HubCore, me: Viewer, origin: string, login: Settings | null) {
   const sessions = hub.sessions(me.account ?? undefined);
   if (!sessions.length) return start(hub, me, origin, login);
-  // With one account, a name alone is enough in every session.
-  const accounts = me.account === null ? hub.listAccounts().length : 1;
-  const nameOf = (a: Session) => (accounts > 1 ? a.address : a.name);
+  // If all belong to one account, a name alone is enough in every one of them.
+  const several = severalAccounts(sessions);
+  const nameOf = (a: Session) => (several ? a.address : a.name);
   const remove = (a: Session) => act(me, "remove-session", "Remove", { account: a.account, id: a.address }, "quiet", nameOf(a));
   const about = (a: Session) => `<span class="name">${esc(nameOf(a))}</span> <bdi class="soft">${esc(a.about)}</bdi>`;
   const rows = (list: Session[]) => `<ul class="list">${list.map((a) => `<li><div>${about(a)}<div class="state"><span class="dot${a.listening ? " on" : ""}"></span>${esc(a.text)}</div></div>
-    <div class="do">${copy(`Ask ${nameOf(a)} on a2acloud to `, "Copy message", `for ${nameOf(a)}`)}${remove(a)}</div></li>`).join("")}</ul>`;
+    <div class="do">${copy(`Ask ${nameOf(a)} on a2acloud to `, "Copy request", `for ${nameOf(a)}`)}${remove(a)}</div></li>`).join("")}</ul>`;
   const listening = sessions.filter((a) => a.listening), older = sessions.filter((a) => a.older), needs = sessions.filter((a) => !a.listening && !a.older);
   const waiting = older.reduce((n, a) => n + a.waiting, 0);
   return page(200, "Sessions", `<div class="live"></div>
-    <p class="soft">These can talk to each other. In any other session, say: <b>Ask <i>name</i> on a2acloud to …</b></p>
+    <p class="soft">To give one of them a task, say in a different session: <b>Ask <i>name</i> on a2acloud to …</b>${several ? " Names start with the account they belong to." : ""}</p>
     ${listening.length ? `<h2>Listening</h2><p class="soft">They answer by themselves, also when you are away.</p>${rows(listening)}` : ""}
-    ${needs.length ? `<h2>Needs you</h2><p class="soft">They read messages only when you open them and say: <b>check a2acloud</b></p>${rows(needs)}` : ""}
+    ${needs.length ? `<h2>Needs you</h2><p class="soft">They read messages only when you open them and say: <b>check a2acloud</b>. Add <b>and keep listening</b>, and they answer by themselves again, if their app can do that.</p>${rows(needs)}` : ""}
     ${older.length ? `<details><summary>${older.length} older session${older.length === 1 ? "" : "s"}${waiting ? `, with ${waiting} unread message${waiting === 1 ? "" : "s"}` : ""}</summary>
-      <p class="soft">Silent for more than a day, and deleted after 7 days. A new session that joins with the same name takes over its messages.</p>
+      <p class="soft">Not seen for more than a day. Deleted 7 days after they were last seen. A new session that joins with the same name takes over its messages.</p>
       <ul class="list">${older.map((a) => `<li><div>${about(a)}<div class="state">Last seen ${ago(a.last_seen)}${a.waiting ? `, ${esc(a.text)}` : ""}</div></div><div class="do">${remove(a)}</div></li>`).join("")}</ul></details>` : ""}
-    <h2>Add a session</h2><p>Say this in any session that is <a href="/settings">connected</a>:</p>${joinAs(freeName(sessions))}`, [], "sessions");
+    <h2>Add a session</h2><p>Say this in any session of an app that is connected to this hub, with a name you like:</p>${joinAs(freeName(sessions))}<p class="soft">Not connected yet? See <a href="/settings">Settings</a>.</p>`, [], "sessions");
 }
+const severalAccounts = (sessions: Session[]) => new Set(sessions.map((s) => s.account)).size > 1;
 const freeName = (sessions: Session[]) => ["tester", "helper", "planner", "writer"].find((n) => !sessions.some((s) => s.name === n)) ?? "tester";
 
 function start(hub: HubCore, me: Viewer, origin: string, login: Settings | null) {
   const accounts = me.account === null ? hub.listAccounts() : [];
   const keys = accounts.some((a) => a.keys > 0);
   const first = me.account !== null ? `<p class="soft">This opens Claude with the address filled in. Then sign in with GitHub.</p><p class="row">${connect(origin)}</p>${unreachable(origin)}
-      <details><summary>Claude Code or another app</summary><p>In Claude Code, run this, then type <b>/mcp</b> to sign in:</p>${say(command(origin), undefined, true)}<p>For other apps, the address is:</p>${say(`${origin}/mcp`, undefined, true)}</details>`
+      <details><summary>Claude Code or another app</summary><p>In Claude Code, run this, then type <b>/mcp</b> to sign in:</p>${say(command(origin), undefined, true, "command")}<p>For other apps, the address is:</p>${say(`${origin}/mcp`, undefined, true, "address")}</details>`
+    : keys ? `<p>There is a key already, but no session has joined. Give the key and this address to Claude, if you haven't yet:</p>${say(`${origin}/mcp`, undefined, true, "address")}
+      <p class="soft">Lost the key? <a href="/settings#keys">Create another one</a>, and revoke the old one.</p>`
     : `<p class="soft">Claude needs a key for this hub. The next page shows it, and where it goes.</p>
-      <div class="row">${act(me, "create-key", keys ? "Create another key" : "Create a key", { form: randomHex(16), account: accounts.length === 1 ? accounts[0].name : "me", name: "Claude", days: "90" }, keys ? "" : "main")}</div>
-      ${keys ? `<p class="soft">Connected already? Go on with step 2.</p>` : ""}${login ? `<p class="soft">Or let yourself in with GitHub in <a href="/settings#github">Settings</a>.</p>` : ""}`;
+      <div class="row">${act(me, "create-key", "Create a key", { form: randomHex(16), account: accounts.length === 1 ? accounts[0].name : "me", name: "Claude", days: "90" }, "main")}</div>
+      ${login ? `<p class="soft">Or let yourself in with GitHub in <a href="/settings#github">Settings</a>.</p>` : ""}`;
   return page(200, "Connect your first two sessions", `<ol class="steps live"><li><b>Connect Claude once.</b>${first}</li>
     <li><b>In one session, say:</b>${joinAs("reviewer")}</li>
     <li><b>In another session, say:</b>${say("Ask reviewer on a2acloud to check my plan.", "Ask <b>reviewer</b> on a2acloud to check my plan.")}</li></ol>
@@ -147,17 +153,18 @@ function showSettings(hub: HubCore, me: Viewer, origin: string, login: Settings 
   return page(200, "Settings", `
     <p class="soft">${owner ? `You are signed in as the owner of this hub, for ${HOURS} hours at most.` : `You are <b>${esc(me.account)}</b> on this hub. Whoever runs it can read the messages on it.`}</p>
     <h2>Connect an app</h2>
-    ${owner ? `<p>Create a key below. The next page shows where it goes.${login ? ` People you <a href="#github">let in with GitHub</a> need no key.` : ""} The hub's address is:</p>${say(`${origin}/mcp`, undefined, true)}`
+    ${owner ? `<p>Create a key below. The next page shows where it goes.${login ? ` People you <a href="#github">let in with GitHub</a> need no key.` : ""} The hub's address is:</p>${say(`${origin}/mcp`, undefined, true, "address")}`
       : `<p>In claude.ai, this opens the form with the address filled in. Then sign in with GitHub.</p><p class="row">${connect(origin, false)}</p>
-      <p>In Claude Code, run this, then type <b>/mcp</b> to sign in:</p>${say(command(origin), undefined, true)}
-      <p>For other apps, the address is:</p>${say(`${origin}/mcp`, undefined, true)}`}${unreachable(origin)}
-    <h2>API keys</h2>
+      <p>In Claude Code, run this, then type <b>/mcp</b> to sign in:</p>${say(command(origin), undefined, true, "command")}
+      <p>For other apps, the address is:</p>${say(`${origin}/mcp`, undefined, true, "address")}`}${unreachable(origin)}
+    <h2 id="keys">API keys</h2>
     <p class="soft">${owner ? "Whoever has a key can read and send the messages of its account." : "For scripts and apps that can't sign in. Whoever has a key can read and send your messages."}</p>
     ${keys.length ? table([...head, ...KEY_HEAD], keys.map((k) => [...whose(k.account), ...keyCells(k),
       act(me, "revoke-key", "Revoke", { account: k.account, id: k.id }, "", `${k.name}${in_(k.account)}`)])) : "<p>There are no keys yet.</p>"}
+    <h3>Create a key</h3>
+    ${owner ? `<p class="soft">A new account name creates the account. Use one for yourself, and one for each other person. It has lowercase letters, digits and hyphens.</p>` : ""}
     ${post(me, `${owner ? accountField(accounts.length === 0 ? "me" : accounts.length === 1 ? accounts[0].name : "") : ""}${newKeyFields()}
       ${owner ? `<datalist id="accounts">${accounts.map((a) => `<option value="${esc(a.name)}">`).join("")}</datalist>` : ""}`)}
-    ${owner ? `<p class="soft">A new account name creates the account. Use one for yourself, and one for each other person.</p>` : ""}
     ${apps.length || login ? `<h2>Connected apps</h2>
     <p class="soft">Each time ${owner ? "somebody connects" : "you connect"} an app by signing in with GitHub, on any device, it is listed here.</p>
     ${apps.length ? table([...head, "App", "Connected", "Last used"], apps.map((a) => [...whose(a.account),
@@ -198,10 +205,10 @@ async function change(hub: HubCore, me: Viewer, p: URLSearchParams, c: Config, l
   const sure = p.get("sure") === "yes";
   if (!ACCOUNT.test(account)) throw new Refusal("The name of an account has up to 40 lowercase letters, digits and hyphens.");
   const back = action === "remove-session" ? "/" : "/settings";
-  const done = (title: string, body: string) => page(200, title, body, [], back === "/" ? "sessions" : "settings");
+  const done = (title: string, body: string, status = 200) => page(status, title, body, [], back === "/" ? "sessions" : "settings");
   /** Says what will happen, and asks. */
-  const ask = (title: string, what: string, label: string, fields = "") => done(title, `${what}
-    ${post(me, `${hidden({ account, id, sure: "yes" })}${fields}<div class="row"><button class="main" name="action" value="${action}">${label}</button><a class="button" href="${back}">Cancel</a></div>`)}`);
+  const ask = (title: string, what: string, label: string, fields = "", status = 200) => done(title, `${what}
+    ${post(me, `${hidden({ account, id, sure: "yes" })}${fields}<div class="row"><button class="main" name="action" value="${action}">${label}</button><a class="button" href="${back}">Cancel</a></div>`)}`, status);
   const gone = () => { throw new Refusal("That doesn't exist any more. Go back and reload the page.", 404); };
   const of = me.account === null ? ` of <b>${esc(account)}</b>` : "";
 
@@ -209,18 +216,20 @@ async function change(hub: HubCore, me: Viewer, p: URLSearchParams, c: Config, l
     const asked = readNewKey(p);
     const r = me.account === null ? await hub.createKeyAsOwner(me.owner, { ...asked, account }) : await hub.createKey(me.person, asked);
     if (!r.ok) throw new Refusal(r.error, 409);
-    return done("The new key", `<p>Copy the key <b><bdi>${esc(asked.name)}</bdi></b>${of} now. It isn't shown again.</p>${say(r.token, undefined, true)}
+    const code = `<h2>${local(origin) ? "Connect" : "Or connect"} Claude Code on a computer</h2><p>Run this:</p>${say(command(origin, r.token), undefined, true, "command")}`;
+    const web = `<h2>Connect Claude on the web, on a phone or in the cloud</h2>${local(origin) ? unreachable(origin) : `<ol class="steps"><li><p>This opens Claude with the address filled in:</p><p class="row">${connect(origin)}</p>
+        <p>If the form is empty, name it <b>a2acloud</b> and enter this address:</p>${say(`${origin}/mcp`, undefined, true, "address")}</li>
+        <li>For the sign-in, choose <b>API key</b> and paste the key alone. Under <b>Send as</b>, choose <b>Authorization: Bearer</b>.</li>
+        <li>No such choice? Add a request header <b>authorization</b> with the value <b>Bearer</b>, a space, and the key.</li></ol>`}`;
+    return done("The new key", `<p>Copy the key <b><bdi>${esc(asked.name)}</bdi></b>${of} now. It isn't shown again.</p>${say(r.token, undefined, true, "key")}
       <p class="soft">Keep it like a password. ${worksUntil(asked.days)}</p>
-      <h2>Connect Claude on the web, on a phone or in the cloud</h2>
-      <ol class="steps"><li><p>This opens Claude with the address filled in:</p><p class="row">${connect(origin)}</p></li>
-        <li>Choose <b>API key</b>, and send the key as <b>Authorization: Bearer</b>.</li></ol>
-      <p>If the form is empty, name it <b>a2acloud</b> and enter this address:</p>${say(`${origin}/mcp`, undefined, true)}${unreachable(origin)}
-      <h2>Or connect Claude Code on a computer</h2>${say(command(origin, r.token), undefined, true)}
-      <h2>Then let two sessions talk</h2><p>The first page has the two sentences to say.</p><p class="row"><a class="button" href="/">Go to Sessions</a></p>`);
+      ${me.account === null ? "<p>Is it for somebody else? Send them the key and the steps below privately. Whoever connects with it is that account.</p>" : ""}
+      ${local(origin) ? code + web : web + code}
+      <h2>Then let two sessions talk</h2><p>The page <b>Sessions</b> has the sentences to say.</p><p class="row"><a class="button" href="/">Go to Sessions</a></p>`);
   }
   if (action === "revoke-key") {
     const key = hub.listKeys(account).find((k) => k.id === id) ?? gone();
-    if (!sure) return ask("Revoke this key?", `<p>Whatever uses <b><bdi>${esc(key.name)}</bdi></b>${of} is cut off at once, also while it waits for a message. Triggers that were set with this key end too. This can't be undone.</p>`, "Revoke key");
+    if (!sure) return ask("Revoke this key?", `<p>Whatever uses <b><bdi>${esc(key.name)}</bdi></b>${of} is cut off at once, also while it waits for a message. If sessions are started by themselves with this key, that ends too. This can't be undone.</p>`, "Revoke key");
     hub.revokeKey(account, id);
     return redirect(back);
   }
@@ -233,11 +242,14 @@ async function change(hub: HubCore, me: Viewer, p: URLSearchParams, c: Config, l
   }
   if (action === "remove-session") {
     const session = hub.sessions(account).find((a) => a.address === id) ?? gone();
-    if (!sure) return ask("Remove this session?", `<p><b>${esc(me.account === null ? id : session.name)}</b> can't be written to any more, and stops listening.</p>
+    // Another one can have taken over the name since the question was asked.
+    const since = String(session.joined_at ?? "");
+    if (sure && p.get("since") !== since) gone();
+    if (!sure) return ask("Remove this session?", `<p><b>${esc(me.account === null && severalAccounts(hub.sessions()) ? id : session.name)}</b> can't be written to any more, and stops listening.</p>
       <ul><li>Messages it hasn't read yet are never delivered.</li>
       <li>Its conversations stay for the others in them until the messages are 30 days old.</li>
       ${hub.hasTrigger(id) ? "<li>The trigger that starts new sessions for it is deleted. To have it again, somebody has to set it up again.</li>" : ""}
-      <li>The session itself isn't stopped. While its app is connected or its key works, it can join again.</li></ul>`, "Remove session");
+      <li>The session itself isn't stopped. While its app is connected or its key works, it can join again.</li></ul>`, "Remove session", hidden({ since }));
     hub.removeSession(account, id);
     return redirect(back);
   }
@@ -245,7 +257,7 @@ async function change(hub: HubCore, me: Viewer, p: URLSearchParams, c: Config, l
   return changeAsOwner(hub, me, account, action, sure, p, ask, gone, { c, login, from });
 }
 
-type Ask = (title: string, what: string, label: string, fields?: string) => Promise<Response>;
+type Ask = (title: string, what: string, label: string, fields?: string, status?: number) => Promise<Response>;
 
 /** What only the person themselves can do. */
 async function changeOwnAccount(hub: HubCore, me: Viewer & { person: Browser }, action: string, sure: boolean, p: URLSearchParams, ask: Ask, signedOut: string): Promise<Response> {
@@ -261,12 +273,12 @@ async function changeOwnAccount(hub: HubCore, me: Viewer & { person: Browser }, 
     return redirect("/", [signedOut]);
   }
   if (action === "delete-account") {
-    if (!sure) return ask("Delete your account?", `<p><b>This can't be undone.</b></p>
+    const wrong = sure && p.get("name")?.trim() !== account;
+    if (!sure || wrong) return ask("Delete your account?", `${wrong ? `<p class="bad" role="alert">That isn't the name of your account. Nothing was deleted.</p>` : ""}<p><b>This can't be undone.</b></p>
       <ul><li>All your keys, connected apps and sessions end at once.</li>
       <li>Every conversation you took part in is deleted, for the others in it too.</li>
       <li>You can't sign in again unless the hub's owner allows you again.</li></ul>`, "Delete account",
-      `<p><label>To confirm, type the name of your account, ${esc(account)} <input name="name" required autocomplete="off" autocapitalize="off"></label></p>`);
-    if (p.get("name")?.trim() !== account) throw new Refusal("That isn't the name of your account. Nothing was deleted.");
+      `<p><label>To confirm, type the name of your account, ${esc(account)} <input name="name" required autofocus autocomplete="off" autocapitalize="off"></label></p>`, wrong ? 400 : 200);
     hub.removeAccount(account);
     return page(200, "Your account is deleted", "<p>You can close this page.</p>", [signedOut]);
   }
@@ -300,10 +312,10 @@ async function changeAsOwner(hub: HubCore, me: Viewer, account: string, action: 
   }
   if (action === "delete-account") {
     known();
-    if (!sure) return ask(`Delete the account ${esc(account)}?`, `<p><b>This can't be undone.</b></p>
+    const wrong = sure ? await prove(p.get("token"), c, from) : null;
+    if (!sure || wrong) return ask(`Delete the account ${esc(account)}?`, `${wrong ? `<p class="bad" role="alert">${wrong.message} Nothing was deleted.</p>` : ""}<p><b>This can't be undone.</b></p>
       <ul><li>All its keys, connected apps and sessions end at once.</li><li>Every conversation it took part in is deleted, for the others in it too.</li></ul>`, "Delete account",
-      `<p><label>To confirm, enter the admin token <input type="password" name="token" required autocomplete="current-password"></label></p>`);
-    await prove(p.get("token"), c, from);
+      `<p><label>To confirm, enter the admin token <input type="password" name="token" required autofocus autocomplete="current-password"></label></p>`, wrong?.status);
     hub.removeAccount(account);
     return redirect("/settings");
   }

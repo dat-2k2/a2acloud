@@ -194,7 +194,7 @@ test("a session is listed with what agents wrote about it, harmlessly, and remov
   const { html } = await b.go("/");
   assert.ok(html.includes(address.slice(4)) && !html.includes("<script>alert") && !html.includes("<a href=\"https") && !html.includes("<b>c<") && !html.includes("evil.example/ref"));
   assert.ok(!html.includes(lead.slice(5)), "only one's own");
-  assert.equal((await (await ben()).act({ action: "remove-session", id: address, sure: "yes" })).status, 404);
+  assert.equal((await (await ben()).act({ action: "remove-session", id: address, sure: "yes", since: "" })).status, 404);
   assert.equal((await b.act({ action: "remove-session", id: lead, sure: "yes" })).status, 404);
 
   const bg = await hub.modern((await create(b, "bg")).key);
@@ -203,12 +203,12 @@ test("a session is listed with what agents wrote about it, harmlessly, and remov
   assert.ok(!(await b.act({ action: "remove-session", id: address })).html.includes("trigger"));
   assert.match((await b.act({ action: "remove-session", id: address })).html, /never delivered.*30 days old.*isn't stopped/s);
   const time = Date.now();
-  await b.act({ action: "remove-session", id: address, sure: "yes" });
+  await b.act({ action: "remove-session", id: address, sure: "yes", since: "" });
   assert.match((await waiting).error, /not a session of your account/);
   assert.ok(Date.now() - time < 1500);
   const back = (await s.call("register", { name: "bg", description: "b" })).address;
   const { task } = await bg.call("wait_for_message", { as: back });
-  await b.act({ action: "remove-session", id: back, sure: "yes" });
+  await b.act({ action: "remove-session", id: back, sure: "yes", since: "" });
   assert.equal((await bg.tasks.get(task.taskId)).status, "cancelled");
   await bg.close();
   assert.ok(!(await b.go("/")).html.includes(address.slice(4)));
@@ -219,7 +219,7 @@ test("a session is listed with what agents wrote about it, harmlessly, and remov
   const role = () => hub.http("/wake", key, "PUT", { role: "desk", description: "d", url: null, token: null });
   await role();
   const sent = await cleo.call("send", { as: lead, to: "ann/desk", body: "old" });
-  await b.act({ action: "remove-session", id: "ann/desk", sure: "yes" });
+  await b.act({ action: "remove-session", id: "ann/desk", sure: "yes", since: "" });
   await role();
   assert.equal((await s.call("check_inbox", { as: "ann/desk" })).messages.length, 0);
   assert.equal((await cleo.call("get_thread", { thread_id: sent.thread_id })).messages[0].body, "old", "the conversation stays");

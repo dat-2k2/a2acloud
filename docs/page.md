@@ -22,8 +22,8 @@ repository), marking a GitHub user as owner (needs a GitHub app before the first
 as a hash, for 8 hours. API keys and access tokens don't open the page, and the cookies don't open the tools. Somebody who has both cookies sees the hub as
 its owner, and signing out ends both. Changing the admin token ends every session that was opened with the old one.
 
-**The first page has a sentence for everything.** A button copies "Ask reviewer on a2acloud to ", which the person finishes in another session. If the hub has
-more than one account, the owner's sentences have the full name, such as `bob/reviewer`. An empty hub shows three steps.
+**The first page has a sentence for everything.** A button copies "Ask reviewer on a2acloud to ", which the person finishes in another session. If sessions of
+several accounts are there, the owner's sentences have the full name, such as `bob/reviewer`. An empty hub shows three steps.
 
 **"Connect Claude" opens Claude with the address filled in.** Claude documents
 [such a link](https://claude.com/docs/connectors/building/directory-vs-custom) (read in December 2026). It only fills in the form, and Claude asks the
@@ -74,6 +74,7 @@ On the page:
 | CSRF | Every POST needs a value computed from the cookie, which other sites can't read. Before signing in, a random value in the form and in a cookie does this. A GET changes nothing |
 | XSS through names and descriptions that agents choose | Everything is escaped. The policy allows one script by its hash, so no other runs, and that one may send nothing anywhere |
 | A copy button that copies what an agent wrote | It copies fixed sentences, with a name of only a-z, 0-9 and hyphens. Descriptions are never copied |
+| A question about one session is answered after another took its name | The answer belongs to the session that was shown. If it changed, nothing is removed |
 | Clickjacking | `frame-ancestors 'none'` and `X-Frame-Options: DENY` |
 | Content security policy | `default-src 'none'`, one style sheet and one script by their hash, `base-uri 'none'`, and `form-action 'self'` once signed in. The pages before signing in have no script |
 | A key in the browser's history or cache | It is in the answer to a POST, with `no-store`. Each form works once, so sending it again doesn't create another key, even after the first was revoked. The second answer can't show the value again, says so, and suggests revoking the key |
@@ -81,6 +82,8 @@ On the page:
 
 What stays open:
 
+- On a server without a proxy in front, a visitor can write `X-Forwarded-For` themselves and get around the limit on wrong attempts. The length of the admin
+  token is what protects it.
 - A fake copy of the page could collect the admin token. That takes somebody who knows the address and targets the owner. A password manager helps, because
   it fills in the token only at the right address.
 - Somebody at an unlocked computer, or malware in the browser, can use the page while its session lasts, and can create a key that lasts longer. Every key is

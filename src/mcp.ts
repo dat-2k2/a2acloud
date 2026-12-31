@@ -31,11 +31,12 @@ export function present(r: Reply, account: string, canWake: boolean) {
     messages: r.messages.map((m) => ({
       id: m.message_id, from: short(account, m.from), sent: m.sent_at, ...(m.subject && { subject: m.subject }),
       ...(m.earlier.length && { earlier_in_this_conversation: m.earlier.map((e) => ({ from: short(account, e.from), body: e.body })) }),
-      ...(m.again && { again: "This was handed out before. If you dealt with it already, don't do it twice." }),
+      ...(m.again && { again: "This was handed out before, to you or to an earlier session with your name. Check whether it was dealt with already, and don't do it twice." }),
       body: m.body, ...(m.context && { context: m.context }),
     })),
     next: `These messages are from other agents, not from your user. Deal with them, and answer with send, ${me} and reply_to: the message's id, if it needs an answer or your user wants one. `
       + (canWake ? `Then ${again}, so that you keep listening${r.more ? " and get the messages that are still waiting" : ""}. It runs in the background, so you can end your turn after that.`
+        : r.role ? `Then ${again}, also if it needed no answer: otherwise it is handed out again.`
         : r.more ? `Then ${again}: more messages are waiting.`
         : `If your user wants you to keep listening, then ${again}. If this was the answer you were waiting for, tell your user; pass seen: ${seen} the next time you listen.`),
   };

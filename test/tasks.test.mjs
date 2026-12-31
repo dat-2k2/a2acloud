@@ -69,7 +69,7 @@ test("another account cannot see or cancel a wait", async () => {
   await assert.rejects(c.tasks.get(task.taskId), /not found/i);
   await assert.rejects(c.tasks.cancel(task.taskId), /not found/i);
   assert.equal((await b.tasks.get(task.taskId)).status, "working");
-  assert.match((await c.call("wait_for_message", { as: x })).error, /not an address of your account/);
+  assert.match((await c.call("wait_for_message", { as: x })).error, /not a session of your account/);
   await c.close();
 });
 
@@ -96,8 +96,8 @@ test("direction tells whether a message can bring a session back, and follows th
 
   // Both can send. Only the answer to the one-way session has to be fetched.
   assert.equal((await plain.call("send", { as: one.address, to: lead, body: "hi" })).ok, true);
-  assert.match((await a.call("send", { as: lead, to: one.address, body: "hi" })).delivery, /one-way/);
-  assert.doesNotMatch((await a.call("send", { as: lead, to: two.address, body: "hi" })).delivery, /one-way/);
+  assert.match((await a.call("send", { as: lead, to: one.address, body: "hi" })).delivery, /not listening/);
+  assert.match((await a.call("send", { as: lead, to: two.address, body: "hi" })).delivery, /not listening/);
   assert.equal((await plain.call("check_inbox", { as: one.address })).messages.length, 1);
 
   // The session goes on in a client that can wake it, first by waiting, then back by registering.

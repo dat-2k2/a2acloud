@@ -4,6 +4,8 @@ export const LIMITS = {
   body: 8_000, // chars; an inbox page of 5 stays readable in one tool result
   context: 40_000, // chars; fetched on demand with get_context
   inboxPage: 5,
+  deliveryChars: 50_000, // of all messages that one listen returns, with their contexts. One message always fits
+  offers: 3, // a session that listens again without confirming gets the same message this often at once, then after its lease
   threadMessages: 30, // these three stop agents that reply to each other forever, or one account flooding the rest
   sendsPerHour: 100, // per account
   unreadPerRecipient: 20, // per sending account
@@ -27,7 +29,7 @@ export type Config = {
   LOGIN_TRIES?: string; CLIENT_TTL_MS?: string; GITHUB_URL?: string; GITHUB_API_URL?: string; // tests replace these
   FIRE_URL_PREFIX?: string;
   ACCESS_TTL_MS?: string; CODE_TTL_MS?: string; SIGN_IN_TTL_MS?: string; BROWSER_TTL_MS?: string; REFRESH_GRACE_MS?: string;
-  LEASE_MS?: string; WAKE_COOLDOWN_MS?: string; RETENTION_MS?: string; SESSION_TTL_MS?: string; // tests shorten these
+  LEASE_MS?: string; WAKE_COOLDOWN_MS?: string; RETENTION_MS?: string; SESSION_TTL_MS?: string; QUIET_MS?: string; OLDER_MS?: string; GONE_MS?: string; // tests shorten these
 };
 
 /** What the hub needs from the place it runs in. Everything is synchronous, so code between two awaits runs undisturbed. */
@@ -36,6 +38,8 @@ export interface Host {
   transaction<T>(run: () => T): T;
   /** Calls hub.tick() at this time, replacing the time set before. Null cancels it. */
   schedule(at: number | null): void | Promise<void>;
+  /** True where requests get lost while the hub is off, so that silence right after a start means nothing. */
+  offline?: boolean;
 }
 export type SqlValue = string | number | null | ArrayBuffer;
 
@@ -45,8 +49,9 @@ type Result<T> = ({ ok: true } & T) | { ok: false; error: string };
 const fail = (error: string) => ({ ok: false as const, error });
 
 /**
- * An address that can send and receive. Usually one session ("account/name-k3f9"). An address with a wake trigger is a
- * standing role ("account/name") that a new session is started for; those are created by setWake, never by register.
+ * A name that can send and receive, stored as "account/name". One session holds it at a time: the one that knows "code",
+ * which join() gave it. Without a code it is an address from the old register tool ("account/name-k3f9"), or a standing role
+ * that setWake created and that new sessions are started for.
  */
 type Agent = {
   address: string; account: string; description: string; last_seen: number;
@@ -54,13 +59,15 @@ type Agent = {
   fire_url: string | null; fire_token: string | null; fire_key: string | null;
   can_wake: number | null; // 1: its client can bring it back from idle, 0: it can't, null: not known yet
   wake_attempts: number; last_wake: number; blocked_until: number; wake_error: string | null;
+  code: string | null; joined_at: number | null;
 };
 type Message = {
   id: number; thread_id: string; sender: string; recipient: string; body: string;
   context: string | null; created_at: number; leased_until: number; acked_at: number | null;
+  offered: number; // how often it was handed out
 };
 
-/** A session's open wait_for_message call, polled by its client through MCP tasks/get. */
+/** A session's open listen call, polled by its client through MCP tasks/get. The old wait_for_message has IDs without "listen-". */
 export type Wait = {
   id: string; address: string; created_at: number; updated_at: number; polled_at: number;
   status: "working" | "completed" | "cancelled"; result: string | null;
@@ -84,6 +91,11 @@ type SignIn = {
 export type Tokens = { access_token: string; refresh_token: string; expires_in: number };
 
 export type Inbox = { messages: ReturnType<typeof view>[]; more: boolean };
+/** What listen hands out. "as" is what the session has to call itself in its next call. */
+export type Delivery = { as: string; messages: Delivered[]; more: boolean; replaced?: true };
+export type Delivered = ReturnType<typeof view> & { subject: string; context: string | null; again: boolean; earlier: { from: string; body: string }[] };
+/** What people and agents see of a session. */
+export type Session = { address: string; account: string; name: string; about: string; last_seen: number; listening: boolean; older: boolean; waiting: number; text: string };
 
 const newKey = () => newToken("a2a_"); // the prefix lets secret scanners recognise a leaked key
 const base64url = (b64: string) => b64.replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
@@ -93,6 +105,13 @@ async function newToken(prefix: string) {
 }
 
 const suffix = () => Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => "abcdefghjkmnpqrstuvwxyz23456789"[b % 31]).join("");
+
+/** What people call a session, made safe to write anywhere: "DB Reviewer" becomes "db-reviewer". Empty if nothing is left. */
+export const nameOf = (s: string) => s.normalize("NFD").replace(/\p{M}/gu, "").replace(/đ/gi, "d").toLowerCase()
+  .replace(/[^a-z0-9]+/g, "-").slice(0, 31).replace(/^-|-$/g, "").slice(0, 30);
+/** A name as this account says it: its own without the account. */
+export const short = (account: string, address: string) => (address.startsWith(account + "/") ? address.slice(account.length + 1) : address);
+const plural = (n: number, one: string, many: string) => (n === 1 ? `1 ${one}` : `${n} ${many}`);
 
 /** SQL: the address in this column belongs to the account bound to ?. Works after the session itself has expired. */
 const owned = (column: string, param = "?") => `${column} GLOB ${param} || '/*'`;
@@ -111,6 +130,10 @@ export class HubCore {
   private cooldownMs: number; // 2 min = at most 30 fires/hour, the documented per-routine limit
   private retentionMs: number; // messages are deleted this long after they were sent
   private sessionTtlMs: number; // unused sessions and waits are dropped after this
+  private quietMs: number; // a session that isn't listening keeps its name this long after its last call
+  private olderMs: number; // silent sessions are folded away after this
+  private goneMs: number; // clients ask at most 30 s apart, so three missed questions mean that the client is gone
+  private listens = new Map<string, symbol>(); // address -> its newest listen call that holds the connection
   private polls = new Map<string, number>(); // wait -> when its client last asked
   private startedAt = Date.now();
   private noteMs: number; // how old a noted time may get
@@ -130,7 +153,10 @@ export class HubCore {
     this.cooldownMs = Number(config.WAKE_COOLDOWN_MS ?? 2 * 60_000);
     this.retentionMs = Number(config.RETENTION_MS ?? 30 * 24 * 3_600_000);
     this.sessionTtlMs = Number(config.SESSION_TTL_MS ?? 7 * 24 * 3_600_000); // Claude also stops polling a task after 7 days
-    this.noteMs = Math.min(2 * 60_000, this.sessionTtlMs / 10);
+    this.quietMs = Number(config.QUIET_MS ?? 30 * 60_000);
+    this.olderMs = Number(config.OLDER_MS ?? 24 * 3_600_000);
+    this.goneMs = Number(config.GONE_MS ?? 90_000);
+    this.noteMs = Math.min(2 * 60_000, this.goneMs * 4 / 3, this.quietMs, this.sessionTtlMs / 10);
     this.accessTtlMs = Number(config.ACCESS_TTL_MS ?? 3_600_000);
     this.codeTtlMs = Number(config.CODE_TTL_MS ?? 5 * 60_000);
     this.signInTtlMs = Number(config.SIGN_IN_TTL_MS ?? 30 * 24 * 3_600_000);
@@ -159,7 +185,7 @@ export class HubCore {
         address TEXT PRIMARY KEY, account TEXT NOT NULL, description TEXT NOT NULL, last_seen INTEGER NOT NULL,
         fire_url TEXT, fire_token TEXT, fire_key TEXT, wake_attempts INTEGER NOT NULL DEFAULT 0,
         last_wake INTEGER NOT NULL DEFAULT 0, blocked_until INTEGER NOT NULL DEFAULT 0, wake_error TEXT,
-        client TEXT, session_ref TEXT, can_wake INTEGER);
+        client TEXT, session_ref TEXT, can_wake INTEGER, code TEXT, joined_at INTEGER);
       CREATE TABLE IF NOT EXISTS waits (
         id TEXT PRIMARY KEY, address TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
         polled_at INTEGER NOT NULL, status TEXT NOT NULL, result TEXT);
@@ -167,13 +193,13 @@ export class HubCore {
       CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, sender TEXT NOT NULL, recipient TEXT NOT NULL,
         body TEXT NOT NULL, context TEXT, created_at INTEGER NOT NULL,
-        leased_until INTEGER NOT NULL DEFAULT 0, acked_at INTEGER);
+        leased_until INTEGER NOT NULL DEFAULT 0, acked_at INTEGER, offered INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS inbox ON messages (recipient, acked_at, id);
       CREATE INDEX IF NOT EXISTS by_thread ON messages (thread_id, id);
       CREATE INDEX IF NOT EXISTS by_time ON messages (created_at);
     `);
     // Databases created by earlier versions lack these columns.
-    for (const [table, columns] of Object.entries({ agents: ["client TEXT", "session_ref TEXT", "fire_key TEXT", "can_wake INTEGER"], sign_ins: ["client_name TEXT NOT NULL DEFAULT 'unknown'", "created_at INTEGER NOT NULL DEFAULT 0"], accounts: ["created_at INTEGER", "expires_at INTEGER", "last_used_at INTEGER", "github_id INTEGER", "github_login TEXT"] })) {
+    for (const [table, columns] of Object.entries({ agents: ["client TEXT", "session_ref TEXT", "fire_key TEXT", "can_wake INTEGER", "code TEXT", "joined_at INTEGER"], messages: ["offered INTEGER NOT NULL DEFAULT 0"], sign_ins: ["client_name TEXT NOT NULL DEFAULT 'unknown'", "created_at INTEGER NOT NULL DEFAULT 0"], accounts: ["created_at INTEGER", "expires_at INTEGER", "last_used_at INTEGER", "github_id INTEGER", "github_login TEXT"] })) {
       const known = this.sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().map((c) => c.name);
       for (const c of columns) if (!known.includes(c.split(" ")[0])) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${c}`);
     }
@@ -377,7 +403,10 @@ export class HubCore {
   /** The account's own addresses, as its sessions see them. */
   listSessions(account: string) {
     return this.listAgents(account).filter((a) => a.address.startsWith(account + "/"))
-      .map((a) => ({ ...a, has_trigger: Boolean(this.agent(a.address)?.fire_url) }));
+      .map((a) => ({ ...a, has_trigger: this.hasTrigger(a.address) }));
+  }
+  hasTrigger(address: string): boolean {
+    return Boolean(this.agent(address)?.fire_url);
   }
   /** Its unread messages count as read, so that a role of the same name doesn't get them later. Conversations stay for both sides. */
   removeSession(account: string, address: string): boolean {
@@ -580,7 +609,125 @@ export class HubCore {
     this.sql.exec("DELETE FROM access_tokens WHERE expires_at <= ? OR sign_in NOT IN (SELECT id FROM sign_ins)", now);
   }
 
-  // ---- agents -------------------------------------------------------------
+  // ---- sessions -----------------------------------------------------------
+
+  /**
+   * Gives the calling session a name. If another session of the same account is using it, the next free one, such as
+   * "reviewer-2". If that session is gone, its name goes over to this one, with the messages it hasn't confirmed.
+   */
+  async join(account: string, p: { name: string; about?: string; as?: string }, canWake: boolean): Promise<Result<{ as: string; name: string; note?: string }>> {
+    const [asked, code] = p.name.split("#");
+    if (asked.includes("/") && !asked.startsWith(account + "/")) return fail(`You are "${account}" on this hub, so you can't join as "${asked}". Give only the name, without an account.`);
+    const base = nameOf(short(account, asked));
+    if (!base) return fail("The name needs letters from a to z or digits, such as reviewer.");
+    const now = Date.now();
+    const as = p.as ?? (code === undefined ? undefined : p.name);
+    const mine = as === undefined ? null : this.own(account, as);
+    const known = mine && short(account, mine.address);
+    if (mine && (known === base || (known!.startsWith(base + "-") && /^\d+$/.test(known!.slice(base.length + 1))))) {
+      this.sql.exec("UPDATE agents SET description = coalesce(?, description) WHERE address = ?", p.about ?? null, mine.address);
+      this.setCanWake(mine.address, canWake);
+      return { ok: true, as: this.asOf(mine), name: known! };
+    }
+    let name = base;
+    let old = this.agent(`${account}/${name}`);
+    const first = old;
+    for (let i = 2; old && !this.isGone(old); i++) old = this.agent(`${account}/${name = `${base.slice(0, 26)}-${i}`}`);
+    if (!old && this.addressesFull(account)) return fail(`Your account has ${LIMITS.addressesPerAccount} sessions. Ask your user to remove some on the hub's page.`);
+    const address = `${account}/${name}`;
+    const key = suffix();
+    const waiting = this.host.transaction(() => {
+      this.sql.exec(`INSERT INTO agents (address, account, description, last_seen, can_wake, code, joined_at) VALUES (?1, ?2, coalesce(?3, ''), ?4, ?5, ?6, ?4)
+        ON CONFLICT (address) DO UPDATE SET description = coalesce(?3, description), last_seen = ?4, can_wake = ?5, code = ?6, joined_at = ?4, client = NULL, session_ref = NULL`,
+        address, account, p.about ?? null, now, Number(canWake), key);
+      // If the old session's client comes back, this is the answer it finds.
+      if (old) this.sql.exec("UPDATE waits SET status = 'completed', result = ?, updated_at = ? WHERE address = ? AND status = 'working'",
+        JSON.stringify({ ok: false, error: this.replaced(name) }), now, address);
+      this.sql.exec("UPDATE messages SET leased_until = 0, offered = 0 WHERE recipient = ? AND acked_at IS NULL", address);
+      return this.unread(address);
+    });
+    this.notify(address);
+    await this.armAlarm();
+    const note = [
+      name !== base && first && `Another session of your user is "${base}", or was a moment ago, so you are "${name}". Tell your user. If the other one is closed, they can remove it on the hub's page, and you can join again.`,
+      waiting && `${plural(waiting, "message is", "messages are")} waiting for you.`,
+    ].filter(Boolean).join(" ");
+    return { ok: true, as: `${name}#${key}`, name, ...(note && { note }) };
+  }
+  private replaced(name: string) {
+    return `Another session of your user has joined as "${name}" and took over this name, because the hub had not heard from you for a while. You no longer get messages for "${name}". `
+      + "Tell your user, and stop listening. Join under another name only if your user wants that.";
+  }
+  /** What a session has to pass as "as". */
+  private asOf(a: Agent) {
+    return a.code === null ? a.address : `${short(a.account, a.address)}#${a.code}`;
+  }
+  /**
+   * Whether nobody uses this name any more. A client that listens asks again and again, so if it stops, it is gone. Of a session that
+   * isn't listening, or has called since, the hub can't know, and leaves it time. A role is meant to be taken on by the next session
+   * that is started.
+   */
+  private isGone(a: Agent): boolean {
+    if (this.waiters.has(a.address) || this.hasOpenWait(a.address)) return false;
+    if (a.fire_url && this.keyWorks(a.fire_key)) return true;
+    const now = Date.now();
+    const asked = Math.max(0, ...this.sql.exec<{ id: string; polled_at: number }>("SELECT id, polled_at FROM waits WHERE address = ? AND status = 'working'", a.address).toArray()
+      .map((w) => Math.max(this.polls.get(w.id) ?? 0, w.polled_at)));
+    if (!asked || a.last_seen > asked + this.noteMs) return a.last_seen <= now - this.quietMs;
+    return a.last_seen <= now - this.goneMs && !(this.host.offline && now < this.startedAt + this.goneMs);
+  }
+  private unread(address: string): number {
+    return this.count("SELECT count(*) n FROM messages WHERE recipient = ? AND acked_at IS NULL AND leased_until = 0", address);
+  }
+
+  /** Every session on the hub, or those of one account: first who answers, then by when they were last seen. */
+  sessions(account?: string): Session[] {
+    const now = Date.now();
+    return this.sql.exec<Agent>("SELECT * FROM agents ORDER BY last_seen DESC, address").toArray().filter((a) => account === undefined || a.account === account).map((a) => {
+      const waiting = this.unread(a.address);
+      const { last_wake_error: problem } = this.wakeProblem(a) as { last_wake_error?: string };
+      const text = this.waiters.has(a.address) || this.hasOpenWait(a.address) ? "Listening"
+        : a.fire_url && this.keyWorks(a.fire_key) && !problem ? "Starts when a message arrives"
+        : a.can_wake && this.busy(a.address) ? "Working on a message" : null;
+      return {
+        address: a.address, account: a.account, name: short(a.account, a.address), about: a.description, last_seen: a.last_seen, waiting,
+        listening: text !== null, older: text === null && !problem && a.last_seen <= now - this.olderMs,
+        text: text ?? (problem ? `Could not be started: ${problem}` : waiting ? plural(waiting, "message is waiting", "messages are waiting") : "Not listening"),
+      };
+    }).sort((a, b) => Number(b.listening) - Number(a.listening));
+  }
+  /** It took a message a short time ago and hasn't confirmed it. */
+  private busy(address: string): boolean {
+    return this.count("SELECT count(*) n FROM messages WHERE recipient = ? AND acked_at IS NULL AND leased_until > ?", address, Date.now()) > 0;
+  }
+
+  /**
+   * Whom "to" means. A name alone is always a session of one's own account, so another account can't get a message by taking the
+   * same name. If only others have it, or one's own is long silent, the sender has to ask its user.
+   */
+  private resolve(account: string, to: string): Agent | string {
+    const [who] = to.trim().replace(/^@/, "").split("#");
+    const [theirs, rest] = who.split("/");
+    if (rest !== undefined) return this.agent(who) ?? this.agent(`${theirs.trim().toLowerCase()}/${nameOf(rest)}`) ?? this.unknown(account, who);
+    const name = nameOf(who);
+    const own = name ? this.agent(`${account}/${name}`) : null;
+    const others = this.namesakes(account, name);
+    if (own && !(others.length && !own.fire_url && own.last_seen <= Date.now() - this.olderMs)) return own;
+    if (!others.length) return this.unknown(account, who);
+    return `${own ? `Your own "${name}" has been silent for more than a day` : `You have no session called "${name}"`}, but other people on this hub do: ${others.join(", ")}. `
+      + `Nothing was sent. Ask your user whom they mean, then send again with the full name${own ? `, or with "${own.address}" for your own` : ""}.`;
+  }
+  /** Sessions of other accounts with this name that aren't folded away. */
+  private namesakes(account: string, name: string): string[] {
+    return this.sql.exec<{ address: string }>("SELECT address FROM agents WHERE account <> ?1 AND address = account || '/' || ?2 AND (fire_url IS NOT NULL OR last_seen > ?3) LIMIT 5",
+      account, name, Date.now() - this.olderMs).toArray().map((a) => `"${a.address}"`);
+  }
+  private unknown(account: string, who: string) {
+    const all = this.sessions().filter((s) => !s.older).map((s) => short(account, s.address));
+    return `There is no session called "${who.slice(0, 80)}" on this hub. ${all.length ? `There are: ${all.slice(0, 20).join(", ")}.` : "Nobody has joined yet."}`;
+  }
+
+  // ---- the old tools: register, list_agents, check_inbox, wait_for_message, ack, get_thread, get_context. To be removed in 0.6 ----
 
   /** Gives the calling session its own address, or hands it back one it had before. */
   async register(account: string, p: { name?: string; description?: string; address?: string; client?: string; session_ref?: string },
@@ -636,13 +783,13 @@ export class HubCore {
     if (this.hasOpenWait(a.address)) return "soon";
     return a.fire_url && this.keyWorks(a.fire_key) ? "starts_new_session" : "when_it_checks";
   }
-  /** Clients poll at most 30 s apart, so a wait nobody polled for 90 s belongs to a session that is gone. */
+  /** A wait that nobody asked about for a while belongs to a session that is gone. */
   private hasOpenWait(address: string): boolean {
     const now = Date.now();
     // Polls are kept in memory and only noted in the database now and then. After a restart that note has to do.
-    const noted = now < this.startedAt + 90_000 ? 90_000 + this.noteMs : 90_000;
+    const noted = now < this.startedAt + this.goneMs ? this.goneMs + this.noteMs : this.goneMs;
     return this.sql.exec<{ id: string; polled_at: number }>("SELECT id, polled_at FROM waits WHERE address = ? AND status = 'working'", address).toArray()
-      .some((w) => (this.polls.get(w.id) ?? 0) > now - 90_000 || w.polled_at > now - noted);
+      .some((w) => (this.polls.get(w.id) ?? 0) > now - this.goneMs || w.polled_at > now - noted);
   }
   private wakeProblem(a: Agent) {
     const gaveUp = a.wake_attempts >= LIMITS.wakeAttempts && Date.now() >= a.last_wake + this.cooldownMs && this.freeAt(a.address) !== null;
@@ -650,14 +797,24 @@ export class HubCore {
     return error ? { last_wake_error: error + (gaveUp ? `; gave up after ${a.wake_attempts} tries` : "") } : {};
   }
 
-  /** Looks up an address the caller owns, given as "account/name-k3f9" or "name-k3f9". Everything per address goes through here. */
+  /**
+   * Looks up the session that a caller says it is: "name#code" from join, or an address from the old tools. Null if it isn't the
+   * caller's, or if another session has taken over the name. Everything a session does goes through here.
+   */
   private own(account: string, as: string): Agent | null {
-    const address = as.includes("/") ? as : `${account}/${as}`;
+    const [who, code] = as.split("#");
+    const address = who.includes("/") ? who : `${account}/${who}`;
     if (!address.startsWith(account + "/")) return null;
-    // Idle sessions ask every 30 seconds, and every write counts on Cloudflare's free plan.
+    const a = this.agent(address);
+    // Sessions that are started for a role may not know a code.
+    if (!a || !(code === undefined ? a.code === null || a.fire_url : a.code === code)) return null;
+    this.touch(address, Math.min(10_000, this.noteMs));
+    return a;
+  }
+  /** Idle sessions ask every 30 seconds, and every write counts on Cloudflare's free plan. So their time is only roughly known. */
+  private touch(address: string, precision = this.noteMs) {
     const now = Date.now();
-    this.sql.exec("UPDATE agents SET last_seen = ? WHERE address = ? AND last_seen <= ?", now, address, now - this.noteMs);
-    return this.agent(address);
+    this.sql.exec("UPDATE agents SET last_seen = ? WHERE address = ? AND last_seen <= ?", now, address, now - precision);
   }
   private agent(address: string): Agent | null {
     return this.sql.exec<Agent>("SELECT * FROM agents WHERE address = ?", address).toArray()[0] ?? null;
@@ -668,19 +825,29 @@ export class HubCore {
   private addressesFull(account: string): boolean {
     return this.count("SELECT count(*) n FROM agents WHERE account = ?", account) >= LIMITS.addressesPerAccount;
   }
-  private unregistered(as: string) {
-    return fail(`"${as}" is not an address of your account. Call register and use the address it returns.`);
+  private unregistered(account: string, as: string) {
+    const [who, code] = as.split("#");
+    const name = short(account, who);
+    const there = !name.includes("/") && this.agent(`${account}/${name}`);
+    if (there && code !== undefined) return fail(this.replaced(name));
+    if (there) return fail(`"as" must be exactly what join returned to you, such as "${name}#k3f9". If you haven't joined in this session, call join first.`);
+    return fail(`"${as.slice(0, 90)}" is not a session of your account, or not any more. Call join, and use the "as" it returns.`);
   }
 
   // ---- messages -----------------------------------------------------------
 
+  /** To somebody ("to"), or as the answer to a message ("reply_to"), which then counts as read. The old tools reply with "thread_id". */
   async send(account: string, p: {
-    as: string; to: string; body: string; context?: string; thread_id?: string; subject?: string;
-  }): Promise<Result<{ thread_id: string; message_id: number; delivery: string; messages_left_in_thread: number }>> {
+    as: string; to?: string; reply_to?: number; body: string; context?: string; thread_id?: string; subject?: string;
+  }): Promise<Result<{ to: string; thread_id: string; message_id: number; delivery: string; messages_left_in_thread: number; next: string }>> {
     const me = this.own(account, p.as);
-    if (!me) return this.unregistered(p.as);
-    const to = this.agent(p.to);
-    if (!to) return fail(`No agent "${p.to}". Call list_agents for valid addresses.`);
+    if (!me) return this.unregistered(account, p.as);
+    const answered = p.reply_to === undefined ? null : this.sql.exec<Message>(`SELECT * FROM messages WHERE id = ? AND ${owned("recipient")}`, p.reply_to, account).toArray()[0];
+    if (answered === undefined) return fail(`You got no message ${p.reply_to}. To start a conversation, leave out reply_to and give "to".`);
+    if (p.to === undefined && !answered) return fail(`Say whom it is for: "to" with a name from who, or "reply_to" with the id of the message you answer.`);
+    const to = p.to === undefined ? this.agent(answered!.sender) ?? `"${short(account, answered!.sender)}" has left this hub, so it can't be answered.` : this.resolve(account, p.to);
+    if (typeof to === "string") return fail(to);
+    if (answered && to.address !== answered.sender) return fail(`Message ${answered.id} is from "${short(account, answered.sender)}", not from "${short(account, to.address)}". Leave out "to" to answer it, or leave out "reply_to" to start a conversation.`);
     if (to.address === me.address) return fail("You cannot message yourself.");
 
     const now = Date.now();
@@ -688,7 +855,9 @@ export class HubCore {
       return fail(`Your account reached ${LIMITS.sendsPerHour} messages this hour. Stop and report to your user.`);
     if (this.count(`SELECT count(*) n FROM messages WHERE ${owned("sender")} AND recipient = ? AND acked_at IS NULL`, account, to.address) >= LIMITS.unreadPerRecipient)
       return fail(`${to.address} already has ${LIMITS.unreadPerRecipient} unread messages from your account. Wait for it to catch up.`);
-    let threadId = p.thread_id;
+    // Somebody who answers without reply_to still stays in the conversation, so that its limit counts.
+    let threadId = answered?.thread_id ?? p.thread_id ?? this.sql.exec<{ thread_id: string }>(
+      "SELECT thread_id FROM messages WHERE recipient = ? AND sender = ? AND acked_at IS NULL AND leased_until > 0 ORDER BY id DESC LIMIT 1", me.address, to.address).toArray()[0]?.thread_id;
     let count = 0;
     if (threadId) {
       if (!this.canRead(account, threadId)) return fail(`No thread "${threadId}" that you take part in.`);
@@ -696,72 +865,121 @@ export class HubCore {
         return fail(`${to.address} is not part of this thread and would see all of it. Start a new thread instead.`);
       count = this.count("SELECT count(*) n FROM messages WHERE thread_id = ?", threadId);
       if (count >= LIMITS.threadMessages)
-        return fail(`Thread reached its ${LIMITS.threadMessages}-message limit. Stop and report to your user.`);
+        return fail(`This conversation reached its limit of ${LIMITS.threadMessages} messages. Stop and report to your user.`);
     } else {
       threadId = "t_" + crypto.randomUUID().slice(0, 13);
     }
     const thread = threadId;
     const { id } = this.host.transaction(() => {
       this.sql.exec("INSERT OR IGNORE INTO threads VALUES (?, ?, ?)", thread, p.subject ?? "", now);
+      // Only what this session was handed itself, and in this conversation: another message may not be dealt with yet.
+      if (answered) this.sql.exec("UPDATE messages SET acked_at = ? WHERE recipient = ? AND thread_id = ? AND id <= ? AND acked_at IS NULL AND leased_until > 0", now, me.address, thread, answered.id);
       return this.sql.exec<{ id: number }>(
         `INSERT INTO messages (thread_id, sender, recipient, body, context, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
         thread, me.address, to.address, p.body, p.context ?? null, now).one();
     });
 
+    const name = short(account, to.address);
+    const others = to.account === account ? this.namesakes(account, name) : [];
     const delivery = {
-      now: "delivered: the recipient is waiting", soon: "the recipient is waiting and is told within about 30 seconds",
-      starts_new_session: "queued: starting a session for the recipient",
-      when_it_checks: this.direction(to) === "one_way"
-        ? "queued: the recipient is one-way. If it is idle, it sees this only after its user asks it to check its inbox"
-        : "queued: the recipient is not waiting and sees this only when it next checks",
+      now: `delivered: "${name}" is listening`, soon: `"${name}" is listening and is told within about 30 seconds`,
+      starts_new_session: `queued: a session is started for "${name}"`,
+      when_it_checks: to.can_wake && this.busy(to.address) ? `queued: "${name}" is working on another message and reads this one next`
+        : `queued: "${name}" is not listening. It reads this only when its user opens that session and says "check a2acloud". Tell your user.${
+          others.length ? ` ${others.join(", ")} did not get it; that is somebody else's session.` : ""}`,
     }[this.reachable(to)];
     this.notify(to.address);
     this.sql.exec("UPDATE agents SET wake_attempts = 0 WHERE address = ?", to.address);
     await this.armAlarm();
-    return { ok: true, thread_id: threadId, message_id: id, delivery, messages_left_in_thread: LIMITS.threadMessages - count - 1 };
+    const open = this.sql.exec<{ id: number }>("SELECT id FROM messages WHERE recipient = ? AND acked_at IS NULL AND leased_until > 0 ORDER BY id", me.address).toArray().map((m) => m.id);
+    const next = `To get the answer or the next message, call listen with as: "${this.asOf(me)}"${open.length ? `, seen: ${open.at(-1)}. Leave out seen if you haven't dealt with message ${open.join(", ")} yet` : ""}.`;
+    return { ok: true, to: name, thread_id: threadId, message_id: id, delivery, messages_left_in_thread: LIMITS.threadMessages - count - 1, next };
   }
 
-  /** Hands out unacked messages under a lease. Waits up to waitMs when there are none. */
+  /**
+   * Hands out the messages that this session hasn't confirmed, and waits up to waitMs when there are none. "seen" is the last message
+   * it has dealt with: only the session itself can know what reached it, because an answer can get lost on the way.
+   */
+  async listen(access: Access, as: string, seen: number | undefined, waitMs: number): Promise<Result<Delivery>> {
+    const me = this.own(access.account, as);
+    if (!me) return this.unregistered(access.account, as);
+    const now = Date.now();
+    if (seen !== undefined) this.sql.exec("UPDATE messages SET acked_at = ? WHERE recipient = ? AND id <= ? AND acked_at IS NULL AND leased_until > 0", now, me.address, seen);
+    const deadline = now + waitMs;
+    const call = Symbol();
+    this.listens.set(me.address, call);
+    this.notify(me.address); // an earlier call that nobody may be reading any more ends
+    const mine = () => this.listens.get(me.address) === call;
+    try {
+      for (let first = true; ; first = false) {
+        const ended = this.ended(access);
+        if (ended) return fail(ended);
+        if (this.agent(me.address)?.code !== me.code) return this.unregistered(access.account, as);
+        if (!mine()) return { ok: true, as: this.asOf(me), messages: [], more: false, replaced: true };
+        const got = await this.hand(me, first);
+        if (got.messages.length || Date.now() >= deadline) return { ok: true, ...got };
+        await this.wait(me.address, Math.min(deadline, this.freeAt(me.address) ?? deadline) - Date.now());
+      }
+    } finally {
+      if (mine()) this.listens.delete(me.address);
+    }
+  }
+  /** "again": the session asks itself, so whatever it was handed before and didn't confirm has not reached it. */
+  private async hand(a: Agent, again: boolean): Promise<Delivery> {
+    const { messages, more } = await this.take(a.address, again);
+    return { as: this.asOf(a), more, messages: messages.map((m) => ({
+      ...view(m), context: m.context, again: m.offered > 0,
+      subject: this.sql.exec<{ subject: string }>("SELECT subject FROM threads WHERE id = ?", m.thread_id).toArray()[0]?.subject ?? "",
+      // Somebody who took over the name knows nothing of what was said before.
+      earlier: a.joined_at === null ? [] : this.sql.exec<{ from: string; body: string }>(
+        'SELECT sender "from", substr(body, 1, 1000) body FROM (SELECT * FROM messages WHERE thread_id = ? AND id < ? AND created_at < ? ORDER BY id DESC LIMIT 5) ORDER BY id', m.thread_id, m.id, a.joined_at).toArray(),
+    })) };
+  }
+
+  /** The same for the old tools, which confirm with ack. Messages come without their context. */
   async checkInbox(access: Access, as: string, waitMs: number): Promise<Result<Inbox>> {
     const me = this.own(access.account, as);
-    if (!me) return this.unregistered(as);
+    if (!me) return this.unregistered(access.account, as);
     const deadline = Date.now() + waitMs;
     for (;;) {
       const ended = this.ended(access);
       if (ended) return fail(ended);
-      if (!this.agent(me.address)) return this.unregistered(as);
-      const inbox = await this.take(me.address);
+      if (this.agent(me.address)?.code !== me.code) return this.unregistered(access.account, as);
+      const { messages, more } = await this.take(me.address);
+      const inbox = { messages: messages.map(view), more };
       const now = Date.now();
       if (inbox.messages.length || now >= deadline) return { ok: true, ...inbox };
       await this.wait(me.address, Math.min(deadline, this.freeAt(me.address) ?? deadline) - now);
     }
   }
 
-  private async take(address: string): Promise<Inbox> {
+  /** Reserves messages for whoever asked. If they aren't confirmed, they are free again after the lease. */
+  private async take(address: string, again = false): Promise<{ messages: Message[]; more: boolean }> {
     const now = Date.now();
     const rows = this.sql.exec<Message>(
-      "SELECT * FROM messages WHERE recipient = ? AND acked_at IS NULL AND leased_until <= ? ORDER BY id LIMIT ?",
-      address, now, LIMITS.inboxPage + 1).toArray();
-    const page = rows.slice(0, LIMITS.inboxPage);
-    for (const m of page) this.sql.exec("UPDATE messages SET leased_until = ? WHERE id = ?", now + this.leaseMs, m.id);
+      "SELECT * FROM messages WHERE recipient = ?1 AND acked_at IS NULL AND (leased_until <= ?2 OR (?3 AND offered < ?4)) ORDER BY id LIMIT ?5",
+      address, now, Number(again), LIMITS.offers, LIMITS.inboxPage + 1).toArray();
+    let size = 0;
+    const page = rows.slice(0, LIMITS.inboxPage).filter((m, i) => (size += m.body.length + (m.context?.length ?? 0)) <= LIMITS.deliveryChars || i === 0);
+    for (const m of page) this.sql.exec("UPDATE messages SET leased_until = ?, offered = offered + 1 WHERE id = ?", now + this.leaseMs, m.id);
     if (page.length) {
       this.sql.exec("UPDATE agents SET wake_attempts = 0, wake_error = NULL WHERE address = ?", address);
       this.notify(address); // other waiters now need to know when this lease ends
-      await this.armAlarm(); // to look again if this session dies before it acks
+      await this.armAlarm(); // to look again if this session dies before it confirms
     }
-    return { messages: page.map(view), more: rows.length > page.length };
+    return { messages: page, more: rows.length > page.length };
   }
 
   // ---- waits as MCP tasks -------------------------------------------------
 
   /** One per address: a session that waits again has lost track of the earlier wait. */
-  async openWait(account: string, as: string): Promise<Wait | null> {
+  async openWait(account: string, as: string, listen: boolean): Promise<Wait | null> {
     const me = this.own(account, as);
     if (!me) return null;
     const now = Date.now();
     this.sql.exec("DELETE FROM waits WHERE address = ? AND status <> 'working'", me.address);
     this.sql.exec("UPDATE waits SET status = 'cancelled', updated_at = ? WHERE address = ? AND status = 'working'", now, me.address);
-    const id = crypto.randomUUID();
+    const id = (listen ? "listen-" : "") + crypto.randomUUID();
     this.sql.exec("INSERT INTO waits VALUES (?, ?, ?, ?, ?, 'working', NULL)", id, me.address, now, now, now);
     await this.armAlarm();
     return this.findWait(account, id);
@@ -772,10 +990,13 @@ export class HubCore {
     const w = this.findWait(account, id);
     if (!w || w.status !== "working") return w;
     const now = Date.now();
-    this.own(account, w.address); // the session is alive
+    this.touch(w.address); // the session is alive
     this.polls.set(id, now);
     if (w.polled_at <= now - this.noteMs) this.sql.exec("UPDATE waits SET polled_at = ? WHERE id = ?", now, id);
-    const inbox = await this.take(w.address);
+    const me = this.agent(w.address);
+    if (!me) return w;
+    const old = async () => { const { messages, more } = await this.take(w.address); return { messages: messages.map(view), more }; };
+    const inbox = id.startsWith("listen-") ? await this.hand(me, false) : await old();
     if (inbox.messages.length)
       this.sql.exec("UPDATE waits SET status = 'completed', result = ?, updated_at = ? WHERE id = ?", JSON.stringify({ ok: true, ...inbox }), now, id);
     return this.findWait(account, id);
@@ -793,7 +1014,7 @@ export class HubCore {
 
   ack(account: string, as: string, ids: number[]): Result<{ acked: number }> {
     const me = this.own(account, as);
-    if (!me) return this.unregistered(as);
+    if (!me) return this.unregistered(account, as);
     let acked = 0;
     for (const id of ids)
       acked += this.sql.exec("UPDATE messages SET acked_at = ? WHERE id = ? AND recipient = ? AND acked_at IS NULL RETURNING id",
@@ -905,7 +1126,7 @@ export class HubCore {
     this.sql.exec("DELETE FROM agents WHERE fire_url IS NULL AND last_seen <= ?", unused);
     this.sql.exec("DELETE FROM waits WHERE created_at <= ?", unused);
     this.dropOldSignIns();
-    for (const [id, at] of this.polls) if (at <= Date.now() - 90_000) this.polls.delete(id);
+    for (const [id, at] of this.polls) if (at <= Date.now() - this.goneMs) this.polls.delete(id);
     await Promise.all(this.wakeable().filter((a) => this.wakeAt(a) <= Date.now()).map((a) => this.wake(a)));
     await this.armAlarm();
   }
@@ -923,7 +1144,7 @@ export class HubCore {
           "anthropic-version": "2026-10-21", "content-type": "application/json",
         },
         // No message text here: the woken session reads it from the hub, where the sender is known.
-        body: JSON.stringify({ text: `A2A hub: new messages for role "${a.address.split("/")[1]}".` }),
+        body: JSON.stringify({ text: `New messages on a2acloud for the role "${short(a.account, a.address)}". Join a2acloud as "${short(a.account, a.address)}" and listen.` }),
       });
       if (!res.ok) {
         error = `fire returned HTTP ${res.status}`;

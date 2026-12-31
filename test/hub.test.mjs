@@ -78,8 +78,8 @@ test("accounts cannot read, ack or act for each other", async () => {
   assert.match((await c.call("get_context", { message_id: s.message_id })).error, /take part/);
   assert.match((await c.call("send", { as: spy, to: x, thread_id: s.thread_id, body: "hi" })).error, /take part/);
   assert.equal((await c.call("ack", { as: spy, message_ids: [s.message_id] })).acked, 0);
-  for (const tool of ["check_inbox", "wait_for_message"]) assert.match((await c.call(tool, { as: x })).error, /not an address of your account/);
-  assert.match((await c.call("send", { as: x, to: lead, body: "forged" })).error, /not an address of your account/);
+  for (const tool of ["check_inbox", "wait_for_message"]) assert.match((await c.call(tool, { as: x })).error, /not a session of your account/);
+  assert.match((await c.call("send", { as: x, to: lead, body: "forged" })).error, /not a session of your account/);
   assert.equal((await hub.http("/mcp", "wrong", "POST", {})).status, 401);
   assert.equal((await hub.http("/admin/accounts", tokA, "POST", { name: "x" })).status, 403);
   await c.close();

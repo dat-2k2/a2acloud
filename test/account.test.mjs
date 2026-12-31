@@ -203,7 +203,7 @@ test("a session is listed with what agents wrote about it, harmlessly, and remov
   assert.match((await b.act({ action: "remove-session", id: address })).html, /never delivered.*30 days old.*isn't stopped/s);
   const time = Date.now();
   await b.act({ action: "remove-session", id: address, sure: "yes" });
-  assert.match((await waiting).error, /not an address of your account/);
+  assert.match((await waiting).error, /not a session of your account/);
   assert.ok(Date.now() - time < 1500);
   const back = (await s.call("register", { name: "bg", description: "b" })).address;
   const { task } = await bg.call("wait_for_message", { as: back });
@@ -211,7 +211,7 @@ test("a session is listed with what agents wrote about it, harmlessly, and remov
   assert.equal((await bg.tasks.get(task.taskId)).status, "cancelled");
   await bg.close();
   assert.ok(!(await b.go("/account")).html.includes(address));
-  assert.match((await cleo.call("send", { as: lead, to: address, body: "x" })).error, /No agent/);
+  assert.match((await cleo.call("send", { as: lead, to: address, body: "x" })).error, /no session called/);
 
   // A role can come back under its name. What was meant for the removed one doesn't.
   const key = (await create(b, "roles")).key;

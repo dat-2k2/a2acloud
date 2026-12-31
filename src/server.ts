@@ -68,7 +68,7 @@ function schedule(at: number | null) {
   // Node's timers can't wait longer than 24.8 days. Waking up early is harmless: tick() sets the next time.
   if (at !== null) timer = setTimeout(tick, Math.min(Math.max(at - Date.now(), 0), DAY));
 }
-const hub = new HubCore({ sql, transaction, schedule }, env);
+const hub = new HubCore({ sql, transaction, schedule, offline: true }, env);
 await hub.tick(); // catch up with what fell due while the server was off
 
 const METHODS = new Set(["GET", "POST", "PUT", "DELETE"]);
